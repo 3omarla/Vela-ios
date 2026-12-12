@@ -4,6 +4,7 @@ import app.vela.core.model.LatLng
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayInputStream
 import java.util.zip.GZIPInputStream
 import kotlin.math.PI
@@ -14,8 +15,10 @@ import kotlin.math.ln
 import kotlin.math.sinh
 import kotlin.math.tan
 
-/** A named street line from the map's vector tiles (OpenMapTiles `transportation_name`). */
-data class NamedLine(val name: String, val ref: String?, val cls: String?, val points: List<LatLng>, val bridge: Boolean = false)
+/** A named street line from the map's vector tiles (OpenMapTiles `transportation_name`). With
+ *  [link] it is instead a link road (`ramp` in the `transportation` layer): no name, and only
+ *  there to tell a ramp from an at-grade turn onto a highway. */
+data class NamedLine(val name: String, val ref: String?, val cls: String?, val points: List<LatLng>, val bridge: Boolean = false, val link: Boolean = false)
 
 /**
  * The street names [LineNamer] labels a line with, read from the same vector tiles the map draws
@@ -67,19 +70,47 @@ object RoadNameTiles {
         val tiles = tilesAlong(poly)
         if (tiles.isEmpty() || tiles.size > MAX_TILES) return null
         val decoded = coroutineScope {
-            tiles.map { (x, y) ->
-                async {
-                    val key = (x.toLong() shl 32) or y.toLong()
-                    synchronized(cache) { cache[key] }?.let { return@async it }
-                    val bytes = bytes(x, y, fetchMissing) ?: return@async null
-                    val lines = runCatching { decode(bytes, ZOOM, x, y) }.getOrNull() ?: return@async null
-                    synchronized(cache) { cache[key] = lines }
-                    lines
-                }
-            }.awaitAll()
+            tiles.map { (x, y) -> async { linesOf(x, y, fetchMissing) } }.awaitAll()
         }
         if (decoded.count { it == null } * 2 > decoded.size) return null
         return decoded.filterNotNull().flatten()
+    }
+
+    /** One tile's named lines, decoded once and kept. */
+    private suspend fun linesOf(x: Int, y: Int, fetchMissing: Boolean): List<NamedLine>? {
+        val key = (x.toLong() shl 32) or y.toLong()
+        synchronized(cache) { cache[key] }?.let { return it }
+        val bytes = bytes(x, y, fetchMissing) ?: return null
+        val lines = runCatching { decode(bytes, ZOOM, x, y) }.getOrNull() ?: return null
+        synchronized(cache) { cache[key] = lines }
+        return lines
+    }
+
+    /** Tiles [namesNear] reads at most: the 3 by 3 around the center. */
+    const val NAMES_NEAR_TILES = 9
+
+    /** The names of the streets with a point within [radiusM] of [center] (a box), from the
+     *  [maxTiles] tiles nearest the center, whatever zoom the map shows. A tile not read within
+     *  [waitMs] is left out. For the voice search's sounds-like match (SPEC 9.3): zoomed out, the
+     *  map's own tiles hold only the major roads' names. */
+    suspend fun namesNear(center: LatLng, radiusM: Double, maxTiles: Int = NAMES_NEAR_TILES, waitMs: Long = 1_500): List<String> {
+        if (fetch == null) return emptyList()
+        val dLat = radiusM / 111_320.0
+        val dLng = radiusM / (111_320.0 * cos(Math.toRadians(center.lat))).coerceAtLeast(1.0)
+        val cx = tileX(center.lng)
+        val cy = tileY(center.lat)
+        val tiles = (tileX(center.lng - dLng)..tileX(center.lng + dLng)).flatMap { x ->
+            (tileY(center.lat + dLat)..tileY(center.lat - dLat)).map { y -> x to y }
+        }.sortedBy { (x, y) -> (x - cx) * (x - cx) + (y - cy) * (y - cy) }.take(maxTiles)
+        val decoded = coroutineScope {
+            tiles.map { (x, y) -> async { withTimeoutOrNull(waitMs) { linesOf(x, y, fetchMissing = true) } } }.awaitAll()
+        }
+        fun inBox(p: LatLng) = kotlin.math.abs(p.lat - center.lat) <= dLat && kotlin.math.abs(p.lng - center.lng) <= dLng
+        val out = LinkedHashSet<String>()
+        for (l in decoded.filterNotNull().flatten()) {
+            if (l.name.isNotBlank() && l.name !in out && l.points.any(::inBox)) out += l.name
+        }
+        return out.toList()
     }
 
     internal fun tilesAlong(poly: List<LatLng>): Set<Pair<Int, Int>> {
@@ -112,7 +143,8 @@ object RoadNameTiles {
 
     /** The named street lines of one tile. Pure protobuf reading, no library: Tile.layers (3) ->
      *  Layer name (1), features (2), keys (3), values (4), extent (5) -> Feature tags (2), type (3),
-     *  geometry (4). Only line features of `transportation_name` that carry a name are kept. */
+     *  geometry (4). Only line features of `transportation_name` that carry a name are kept, plus
+     *  the link roads of `transportation` as [NamedLine.link] lines. */
     fun decode(raw: ByteArray, z: Int, x: Int, y: Int): List<NamedLine> {
         val bytes = if (raw.size > 2 && raw[0] == 0x1f.toByte() && raw[1] == 0x8b.toByte())
             GZIPInputStream(ByteArrayInputStream(raw)).use { it.readBytes() } else raw
@@ -130,7 +162,7 @@ object RoadNameTiles {
         // A named line lying on a bridge segment of the same class is elevated: a flyover's name must
         // not label the street a walker takes underneath it. The names layer carries no bridge flag.
         return out.map { l ->
-            val segs = bridges.filter { it.first == l.cls }.map { it.second }
+            val segs = if (l.link) emptyList() else bridges.filter { it.first == l.cls }.map { it.second }
             if (segs.isEmpty()) l else {
                 val on = l.points.count { p -> segs.any { b -> b.zipWithNext().any { (a, c) -> segDist(p, a, c) < 6.0 } } }
                 if (on * 2 > l.points.size) l.copy(bridge = true) else l
@@ -192,22 +224,52 @@ object RoadNameTiles {
             }
             if (type != 2) continue // lines only
             var fname: String? = null; var ref: String? = null; var cls: String? = null; var brunnel: String? = null
+            var ramp: String? = null; var network: String? = null; var route1: String? = null
             var i = 0
             while (i + 1 < tags.size) {
                 val k = keys.getOrNull(tags[i]); val v = values.getOrNull(tags[i + 1])
-                when (k) { "name" -> fname = v; "ref" -> ref = v; "class" -> cls = v; "brunnel" -> brunnel = v }
+                when (k) {
+                    "name" -> fname = v; "ref" -> ref = v; "class" -> cls = v; "brunnel" -> brunnel = v; "ramp" -> ramp = v
+                    "network" -> network = v; "route_1_network" -> route1 = v
+                }
                 i += 2
             }
+            ref = tileRef(ref, network, route1)
             if (bridgeLayer) {
-                if (brunnel != "bridge") continue
-                fname = "\u0000"
-            } else if (fname.isNullOrBlank() && ref.isNullOrBlank()) continue
+                if (brunnel != "bridge" && ramp != "1") continue
+                for (part in lineParts(geom) { gx, gy -> toLatLng(gx, gy) }) {
+                    if (brunnel == "bridge") bridges += cls to part
+                    // `ramp` also marks steps, which are paths.
+                    if (ramp == "1" && cls !in NOT_CAR_ROADS) out += NamedLine("", null, cls, part, link = true)
+                }
+                continue
+            }
+            if (fname.isNullOrBlank() && ref.isNullOrBlank()) continue
             for (part in lineParts(geom) { gx, gy -> toLatLng(gx, gy) }) out += NamedLine(fname ?: ref!!, ref, cls, part)
         }
-        if (bridgeLayer) {
-            for (l in out.filter { it.name == "\u0000" }) bridges += l.cls to l.points
-            out.removeAll { it.name == "\u0000" }
+    }
+
+    /**
+     * The route number as a sign writes it. The tiles give a route's number bare ("80") and its
+     * system apart (`network` "us-interstate", `route_1_network` "US:CA"): "I 80", "US 50",
+     * "CA 99", "ON 401". A bare number read as a route had no shield and no compass letter. A ref
+     * that already has its letters ("CR J8", "I 80 Business") and any other network stay as they are.
+     * A road's ID is dropped (`isRouteId`).
+     */
+    internal fun tileRef(ref: String?, network: String?, route1: String?): String? {
+        val r = ref?.trim()?.takeIf { it.isNotEmpty() } ?: return ref
+        if (app.vela.core.nav.isRouteId(r)) return null
+        if (!r.first().isDigit()) return r
+        // "US:CA" or "CA:ON": the state or province code, two letters.
+        val region = route1?.split(':')?.getOrNull(1)?.takeIf { it.length == 2 && it.all(Char::isUpperCase) }
+        val prefix = when {
+            network == "us-interstate" -> "I"
+            network == "us-highway" -> "US"
+            network == "us-state" -> region ?: "SR"
+            network != null && network.startsWith("ca-") && route1?.startsWith("CA:") == true -> region
+            else -> null
         }
+        return if (prefix != null) "$prefix $r" else r
     }
 
     /** A line feature's geometry as its parts. Commands: MoveTo (1) starts a part, LineTo (2)
@@ -344,12 +406,18 @@ object RoadNameTiles {
         }
     }
 
+    /** A tag value as text: a string, or an integer (int 4, uint 5, sint 6) in decimal, which is
+     *  how `ramp` comes. */
     private fun readValue(b: ByteArray, s: Int, e: Int): String? {
         val p = Pb(b, s, e)
         while (p.more()) {
             val (field, wire) = p.key()
-            if (field == 1 && wire == 2) return p.string()
-            p.skip(wire)
+            when {
+                field == 1 && wire == 2 -> return p.string()
+                (field == 4 || field == 5) && wire == 0 -> return p.varint().toString()
+                field == 6 && wire == 0 -> return p.varint().let { (it ushr 1) xor -(it and 1) }.toString()
+                else -> p.skip(wire)
+            }
         }
         return null
     }

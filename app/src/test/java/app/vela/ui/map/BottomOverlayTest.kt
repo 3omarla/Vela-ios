@@ -32,6 +32,13 @@ class BottomOverlayTest {
         assertEquals(BottomOverlay.PLACE, overlay(state.copy(directionsOpen = false)))
     }
 
+    @Test fun `the offline area picker hides a sheet left open and gives it back`() {
+        val state = MapUiState(selected = place, areaPicking = true)
+        assertEquals(BottomOverlay.NONE, overlay(state))
+        assertEquals(BottomOverlay.NONE, overlay(state.copy(directionsOpen = true)))
+        assertEquals(BottomOverlay.PLACE, overlay(state.copy(areaPicking = false)))
+    }
+
     @Test fun `search and street view hide sheets without dropping model data`() {
         val state = MapUiState(selected = place)
         assertEquals(BottomOverlay.NONE, overlay(state, search = true))
@@ -67,5 +74,23 @@ class BottomOverlayTest {
         assertEquals(BottomOverlay.RESULTS, overlay(results))
         assertEquals(BottomOverlay.NONE, overlay(results, search = true))
         assertEquals(BottomOverlay.RESULTS, overlay(results, search = true, picking = true))
+    }
+
+    @Test fun `a live drive never shows the route chooser, even under leftover results`() {
+        val leftover = MapUiState(navigating = true, directionsOpen = true, selected = place, results = listOf(place))
+        assertEquals(BottomOverlay.PLACE, overlay(leftover))
+        assertEquals(BottomOverlay.PLACE, overlay(leftover, google = false))
+        assertEquals(BottomOverlay.NAV_CONTROLS, overlay(leftover.copy(results = emptyList())))
+    }
+
+    @Test fun `a resume gives way to a trip planned while it waited`() {
+        val tap = MapUiState(query = "coffee", results = listOf(place))
+        assertFalse(ResumeYield.movedOn(tap, tap))
+        assertTrue(ResumeYield.movedOn(tap, tap.copy(selected = place)))
+        assertTrue(ResumeYield.movedOn(tap, tap.copy(directionsOpen = true)))
+        assertTrue(ResumeYield.movedOn(tap, tap.copy(query = "gas")))
+        assertTrue(ResumeYield.movedOn(tap, tap.copy(navigating = true)))
+        // Clearing the search or closing what was open is not a new plan.
+        assertFalse(ResumeYield.movedOn(tap, tap.copy(query = "", results = emptyList())))
     }
 }

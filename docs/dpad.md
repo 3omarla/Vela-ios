@@ -56,6 +56,7 @@ All in `app/src/main/java/app/vela/ui/DpadFocus.kt`.
 | `DpadRingBox(shape)` | Rings a Material button or chip at its visible height. `dpadHighlight` on the control itself rings its padded 48 dp box |
 | `VelaSwitch` | A `Switch` whose ring hugs the track |
 | `Modifier.dpadFieldEscape()` | Up and down leave a text field for the control above or below |
+| `Modifier.dpadReadable(shape)` | Makes a line of text a focus stop with a ring in key-driven input, so Down reads a list one line at a time and the scroll follows. Plain text under touch |
 | `Modifier.dpadSwallowHorizontal()`, `Modifier.dpadContainVertical()` | Consume a left or right press that no child handled, and stop up and down from leaving a scroll container |
 | `Modifier.dpadRowSibling(requesters, index)` | Left and right across a row of siblings by `requestFocus` |
 | `rememberDpadFocusKeeper()`, `Modifier.dpadFocusKept`, `DpadFocusHandoff` | Keep focus on a row whose control replaces itself (Download, then progress, then Delete) |
@@ -63,13 +64,22 @@ All in `app/src/main/java/app/vela/ui/DpadFocus.kt`.
 ### The map
 
 `app/src/main/java/app/vela/ui/map/MapDpadController.kt` is the key-to-camera seam: `panBy`,
-`zoomBy`, `selectAtCenter` and `longPressAtCenter`. `VelaMapView` wires its callbacks to the tap
-lambda, the long-press path, the `gestureMove` flag and the navigation zoom override, so a key
-pan detaches the follow camera and arms "Search this area" as a finger pan does.
+`zoomBy`, `rotateBy`, `selectAtCenter`, `longPressAtCenter`, `tapAt` and `longPressAt`.
+`VelaMapView` wires its callbacks to the tap lambda, the long-press path, the `gestureMove` flag,
+the navigation zoom override and the rotate listener's flags, so a key pan detaches the follow
+camera and arms "Search this area" as a finger pan does, and a key turn springs back to north as
+a finger turn does.
 
-`MapScreen` puts a 140 dp focusable target at the center of the screen. Focused, it shows a pill
-reading "OK: move the map" and the arrows keep moving focus. OK engages it, which draws a
-crosshair and a ring at the screen edge:
+Pan, zoom and rotation use the same native MapLibre movement transforms as touch. Zoom and
+rotation anchor at the crosshair instead of the fingers' focal point, keeping that ground point
+fixed with tilt and camera padding too. Zoom without a crosshair anchors at the camera target.
+Pan moves map content opposite the requested camera direction by a fraction of the view size.
+This shared controller serves the assigned map keys, the engaged D-pad map target and the
+on-screen zoom buttons; touch gesture handling itself is unchanged.
+
+`MapDpadTarget`, drawn from `MapScreen`, puts a 140 dp focusable target at the center of the
+screen. Focused, it shows a pill reading "OK: move the map" and the arrows keep moving focus. OK
+engages it, which draws a crosshair and a ring at the screen edge:
 
 | Key | While engaged |
 | --- | --- |
@@ -85,16 +95,45 @@ results sheet, and stays during a drive and over a minimized results bar. Choose
 mounted and, on a D-pad-first device, focuses and engages it at once. `ChooseOnMapOverlay` draws
 the pin and banner there in place of the pill and crosshair.
 
-Settings > Navigation > "Zoom in key" and "Zoom out key" give zoom to two keys of the user's
-choice, such as 2 and 5 on a keypad (`ui/ZoomKeys.kt`). They zoom one level from anywhere on
-the map, engaged or not, and rest while a Settings page is open. `MainActivity.dispatchKeyEvent`
-offers a key that types only after nothing else took it, so the same key still types in a text
-field, and offers a key that does not type (volume, camera) first. The arrows, OK and Back
-cannot be assigned.
-
 A plus and minus pill sits in the bottom-right stack above the parking button, in D-pad mode or
 with Settings > Navigation > "Prefer buttons over swipes" on. It shows only on the bare map and
 in the area picker (`AreaPickOverlay`).
+
+### Map keys
+
+Settings > Navigation has a row per map key (`ui/MapKeys.kt`): zoom in and out, pan up, down,
+left and right, rotate counterclockwise and clockwise, and select. Each takes any one key, and
+"Use the keypad layout" sets them all at once:
+
+| Key | Action |
+| --- | --- |
+| 1, 3 | Zoom out, zoom in, one level, repeating while held |
+| 2, 8, 4, 6 | Pan up, down, left, right by 22% of the view, repeating while held |
+| 7, 9 | Rotate clockwise, counterclockwise by 15 degrees, repeating while held |
+| 5 | Tap whatever is under the crosshair |
+| 5 held 500 ms | Long press at the crosshair: drop a pin, or set the Choose on map point |
+
+They work from anywhere on the map, engaged or not, and rest while a Settings page is open.
+`MainActivity.dispatchKeyEvent` offers a key that types only after nothing else took it, so the
+same key still types in a text field, and offers a key that does not type (volume, camera)
+first. The arrows, OK and Back cannot be assigned. Select works like a finger: in Choose on map
+a tap is a tap, and the hold sets the point.
+
+While a select key is set, a crosshair marks the point it taps while the map keys are in use: a
+map key press shows it, and it fades `MapKeys.CROSSHAIR_SHOW_MS` (4 s) after the last one. "Show
+the crosshair" (with the map keys in Settings > Navigation, on by default) turns it off for good;
+select still taps the same point. During a drive it shows, and select works, only once the camera
+has left the car; a pan key detaches it. The point is the middle of the
+part of the map no panel covers (`MapCover`). A sheet or panel that covers the map reports its
+bounds with `Modifier.coversMap()` on its outermost element, and the search page reports the whole
+map with `CoversWholeMap()`. With nothing of the map visible the crosshair hides and select does
+nothing. New map chrome that covers the map reports, or the crosshair draws over it. While it shows it is
+the one crosshair: the D-pad target draws none of its own, and its "OK: move the map" pill sits
+under it instead of over it.
+
+A key move ends like a finger's: "Search this area" offers itself and the map loads places for the
+new view. The native moves never report camera idle, so the controller reports it
+(`MapDpadController.onMoveEnd`) 300 ms after the move, once after the last key of a quick series.
 
 ### Key paths for gestures
 
@@ -107,6 +146,7 @@ in the area picker (`AreaPickOverlay`).
 | Tap the speaker button (`NavVoiceButton`, Pause in the bar) | OK slides the same three choices out; Left, Right and OK as above |
 | Photo viewer swipe | Left and right |
 | Long press on a suggestion row | The trailing overflow button opens the same menu |
+| Long press a place's address, phone, website, coordinates or hours to copy it | Hold OK on the row |
 | Drag to reorder stops (`StopsEditorSheet`) | Up and down buttons on each row in D-pad mode |
 | Swipe a list row to delete or edit, drag its handle to reorder (`ListsSheet`) | Right from the row reaches its handle and Left returns. On the handle, Up and Down move the list and OK opens the editor, which has Delete. Down from the row goes to the next row |
 | Drag a chip's handle to reorder (Settings > Search > Quick search buttons) | Right from the row's switch reaches its handle and Left returns. On the handle, Up and Down move the chip and OK flips the switch. Down from the switch goes to the next row's switch |
@@ -136,10 +176,10 @@ stop. SPEC 10.4 covers the hub, the routes and the search.
 
 ### Small screens
 
-`AdaptiveDensity.wrap` runs first in both `attachBaseContext` calls (`MainActivity`, `VelaApp`).
-On a screen narrower than `MIN_WIDTH_DP` (360 dp) it lowers the density until the screen reports
+`AdaptiveDensity.override` runs in both `attachBaseContext` calls (`MainActivity`, `VelaApp`).
+On a display narrower than `MIN_WIDTH_DP` (360 dp) it lowers the density until the screen reports
 360 dp of width, so standard Material layouts fit a 240 px keypad phone. At 360 dp and above it
-returns the context untouched.
+changes nothing. SPEC 10.3 has the rule for picture-in-picture and split screen.
 
 ## Traps
 
@@ -174,7 +214,7 @@ Focus:
   map target panned whenever it held focus, and nothing else on the screen could be reached.
 - On a small screen a fixed layout pushes the primary button off the bottom. Welcome scrolls,
   and on a D-pad-first device opens scrolled to the bottom so Get started can take focus.
-  `VelaDialog` (90% of screen height), `VelaMenu` (85%) and the classic directions panel's body
+  `VelaDialog` (90% of screen height), `VelaMenu` (85% as a chooser, 70% as a touch menu) and the classic directions panel's body
   (58%) cap their height and scroll.
 
 Search bar (`SearchBar.kt`, `MapScreen`):
@@ -183,6 +223,10 @@ Search bar (`SearchBar.kt`, `MapScreen`):
   search. In D-pad mode the field is disabled and cannot take focus until armed. OK on the text
   region arms and focuses it, and losing focus disarms it. A field that was only unfocusable
   swallowed taps on phones with both a touchscreen and a keypad.
+- On Android 8.x (API 26 and 27) touch arms the field too (`armFirst`): a tap on the text region
+  arms and focuses it. Those versions hand focus to the first focusable view when the window opens
+  and after every `clearFocus`, in touch mode as well, and on the map that view was this field, so
+  every way out of search reopened it and a cold start opened straight into it.
 - A focused field counts as armed, however it got its focus. A tap focuses it with no arming,
   and the first key typed on a physical keyboard turns D-pad mode on: unarmed, the field was
   disabled under the cursor and everything after the first character was lost.
@@ -235,11 +279,14 @@ adb:
 | Search overlay | The armed field. Down reaches the rows | Back |
 | Results sheet | The search bar keeps focus. Down reaches the filter chips and rows | Back clears the search |
 | Place sheet | The drag handle | Back |
-| Route chooser (`GoogleStyleDirectionsPanel`, the default) and the classic panel (`DirectionsPanel`) | The Drive tab | Back |
+| Route chooser (`GoogleStyleDirectionsPanel`, the default) and the classic panel (`DirectionsPanel`) | The Drive tab. On the Transit tab each trip card's summary is a stop, and OK opens it; an open card's Start button and each step that expands are stops of their own below it (`TransitRow`), and so is each stop of an open stop list and each line of an open walk (`dpadReadable`) | Back |
 | Choose on map | The map target, engaged | OK confirms, Back cancels |
-| Step list | The first step, or the current step during a drive | Back |
+| The ruler (`MeasureBar`) | The map target, engaged: OK adds a point. Back disengages, and the arrows reach Undo and Done | Done, or Back once disengaged (it takes a point off, then leaves) |
+| Drawing (`DrawBar`) | No focus is placed: it lands on the search bar. OK on the map target engages it and then adds a point; Back disengages, and the arrows reach the bar | Back once disengaged (it takes a point off, then leaves) |
+| Step list | The first step, or the current step during a drive. During a drive Up reaches the Drive options row above it, and OK opens or closes it; open, each avoid chip, Remember for next time, each map tile, each volume tier and Settings are stops | Back |
 | Transit route detail (`RouteDetailSheet`) | The back arrow | Back |
 | Navigation | The map stays primary. The banner, bar handle and buttons are focus stops | Back asks to end the drive |
+| The phone's card while a car screen is up (`CarPhoneCard`) | Show map here | During a drive Back asks to end it, as in Navigation. With no drive Back goes to the system, as on the bare map |
 | Driving mode (`DrivingChrome`) | As the bare map. The bar's X, the locate and voice buttons and the credit are focus stops | Back, as on the bare map; OK on the X leaves the mode |
 | Search along the route (`NavSearchChips`) | The close button | Back |
 | Photo viewer | The viewer | Back |
@@ -253,12 +300,15 @@ adb:
 | `VelaMenu` | The first item | Back |
 | Layers panel (`LayersPanel`) | The first map type tile. Arrows move across the tile rows and down to the switch row, OK picks or toggles and keeps the panel open; OK on the Driving mode row closes it | Back |
 | Time and date picker (`PickerDialog`), Your lists (`ListsSheet`), voice capture (`VoiceCaptureDialog`) | Their OK, New list and Done buttons | Back |
-| List editor (`ListEditorDialog`) | The name field. Down reaches the icons, the colors and the buttons | Back |
+| List editor (`ListEditorDialog`) | The name field. Down reaches Show on map (OK toggles it), the icons, the colors and the buttons | Back |
 | Place icon (`PlaceIconDialog`), parking history (`ParkingHistorySheet`) | Cancel, and the newest spot | Back |
 
 ### Known limitations
 
 - Photo pinch zoom and map tilt have no key path.
+- On a touch phone with a keyboard, a typing key pressed while nothing has focus goes to the
+  search field, which Android focuses first. Digit map keys work on a D-pad-first device, where
+  the search field stays disarmed until OK.
 - With key input the soft keyboard stays hidden, so typing needs hardware keys.
 - The key scrolling of the full-screen reviews page has not been checked against a loaded page.
 

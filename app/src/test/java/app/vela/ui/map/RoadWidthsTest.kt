@@ -1,0 +1,67 @@
+package app.vela.ui.map
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** The road classes keep their order at every zoom, and minor streets stay well under the main roads
+ *  ([RoadWidths]). Two-way widths at `roadWidthScale` 1, edges on and off. */
+class RoadWidthsTest {
+    private val zooms = (25..40).map { it / 2.0 } // z12.5 .. z20
+    private fun m(cls: String) = RoadWidths.WIDTH_M.getValue(cls)
+    private fun fill(cls: String, z: Double) = RoadWidths.fill(cls, z, m(cls))
+    private fun casing(cls: String, z: Double, edges: Boolean) = RoadWidths.casing(cls, z, m(cls), edges)
+
+    @Test fun `classes keep their order wherever both are drawn`() {
+        val order = listOf("service_track", "minor", "secondary_tertiary", "trunk_primary", "motorway")
+        for (edges in listOf(true, false)) for (z in zooms) {
+            for ((lo, hi) in order.zipWithNext()) {
+                if (fill(lo, z) <= 0.0 || fill(hi, z) <= 0.0) continue
+                // Trunk and motorway share a base curve; service can meet minor at its cap.
+                val strict = lo == "minor" || lo == "secondary_tertiary"
+                for ((what, a, b) in listOf(
+                    Triple("fill", fill(lo, z), fill(hi, z)),
+                    Triple("casing", casing(lo, z, edges), casing(hi, z, edges)),
+                )) {
+                    val ok = if (strict) a < b else a <= b
+                    assertTrue("$what $lo $a vs $hi $b at z$z edges=$edges", ok)
+                }
+            }
+        }
+    }
+
+    @Test fun `minor streets stay about three quarters of a secondary road, as Google's do`() {
+        // Google at z16, z17 and z18: a residential street 14, 27 and 53 px, a tertiary street 17, 33
+        // and 65, a secondary road 21, 42 and 82 (0.70 to 0.74 of their mean).
+        // From z16, where both are drawn at their real width. Under it the class order holds.
+        for (edges in listOf(true, false)) for (z in zooms.filter { it >= 16.0 }) {
+            val ratio = casing("minor", z, edges) / casing("secondary_tertiary", z, edges)
+            assertTrue("minor/secondary casing $ratio at z$z edges=$edges", ratio <= 0.76)
+        }
+        for ((z, google) in listOf(16.0 to 14.0, 17.0 to 27.0, 18.0 to 53.0)) {
+            assertEquals("minor casing at z$z", google, casing("minor", z, true), google * 0.1)
+        }
+        for ((z, google) in listOf(16.0 to 19.0, 17.0 to 37.5, 18.0 to 73.5)) {
+            assertEquals("secondary casing at z$z", google, casing("secondary_tertiary", z, true), google * 0.1)
+        }
+        // At z15 streets are still lines, as on Google (5 px, and 4 to 7 for a secondary road).
+        assertEquals(5.0, casing("minor", 15.0, true), 1.0)
+        assertEquals(6.0, casing("secondary_tertiary", 15.0, true), 1.5)
+    }
+
+    @Test fun `widths never shrink as the map zooms in`() {
+        val all = (10..40).map { it / 2.0 }
+        for (cls in RoadWidths.BASE.keys) for (edges in listOf(true, false)) {
+            for ((z0, z1) in all.zipWithNext()) {
+                assertTrue("$cls fill z$z0 -> z$z1", fill(cls, z1) >= fill(cls, z0) - 1e-9)
+                assertTrue("$cls casing z$z0 -> z$z1 edges=$edges", casing(cls, z1, edges) >= casing(cls, z0, edges) - 1e-9)
+            }
+        }
+    }
+
+    @Test fun `scale 0 leaves the base curves`() {
+        for (cls in RoadWidths.BASE.keys) for (z in zooms) {
+            assertEquals(RoadWidths.expInterp(RoadWidths.BASE.getValue(cls).first, z), RoadWidths.fill(cls, z, 0.0), 1e-9)
+        }
+    }
+}

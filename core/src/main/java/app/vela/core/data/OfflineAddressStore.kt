@@ -107,13 +107,6 @@ class OfflineAddressStore @Inject constructor(
         .use { if (it.moveToFirst()) it.getInt(0) else 0 } + OfflinePacks.count("addr")
 
     /**
-     * Reverse-geocode a point to a display address, so an offline POI that OSM never tagged with an
-     * `addr:*` (most US chain locations) still shows *something* Google-like. Prefers the nearest mapped
-     * house within [REV_ADDR_M] (usually the POI's own building), else falls back to the nearest street
-     * name within [REV_STREET_M] ("on W Covell Blvd"), else null. Bounded by a small lat/lng box so it
-     * scans only nearby rows, not the whole index.
-     */
-    /**
      * The "City, ST 12345" that the places around [loc] carry, from the downloaded packs
      * (2026-09-23, user: offline results showed "123 Main St" with no city, state or ZIP). OSM
      * tags many places with only the number and street, but a neighborhood's other places usually
@@ -158,27 +151,58 @@ class OfflineAddressStore @Inject constructor(
         return withLocality(address, localityNear(loc))
     }
 
-    fun reverseGeocode(loc: LatLng): String? {
-        val box = arrayOf(
-            (loc.lat - REV_BOX_DEG).toString(), (loc.lat + REV_BOX_DEG).toString(),
-            (loc.lng - REV_BOX_DEG).toString(), (loc.lng + REV_BOX_DEG).toString(),
-        )
-        var bestAddr: Pair<Double, String>? = null
-        fun considerAddr(hn: String?, street: String?, city: String?, lat: Double, lng: Double) {
-            val d = loc.distanceTo(LatLng(lat, lng))
-            if (d <= REV_ADDR_M && (bestAddr == null || d < bestAddr!!.first)) {
-                val label = listOfNotNull(
-                    listOfNotNull(hn, street).joinToString(" ").ifBlank { null },
-                    city,
-                ).joinToString(", ").ifBlank { null }
-                if (label != null) bestAddr = d to label
-            }
+    /** What [reverseHit] found at a point. */
+    data class ReverseHit(
+        /** The street line: "1451 W Covell Blvd" for a house, the street's name alone otherwise. */
+        val street: String,
+        /** The whole line, with the city, state and ZIP the places around it carry when known. */
+        val address: String,
+        /** A mapped house with a number and a street named the point. False: an [estimate], the
+         *  nearest street alone, or a mapped point without a number or a street. */
+        val house: Boolean,
+        /** The matched house's own point, when [house]. */
+        val at: LatLng?,
+        /** A number estimated between two mapped houses of the street ([HouseNumberEstimate]),
+         *  written as a plain house number ("1459 W Covell Blvd"). Never [house], never [at]. */
+        val estimate: Boolean = false,
+    )
+
+    /**
+     * Reverse-geocode a point to a display address, so an offline POI that OSM never tagged with an
+     * `addr:*` (most US chain locations) still shows *something* Google-like. Prefers the nearest mapped
+     * house within [REV_ADDR_M] (usually the POI's own building), else falls back to the nearest street
+     * name within [REV_STREET_M] ("on W Covell Blvd"), else null. Bounded by a small lat/lng box so it
+     * scans only nearby rows, not the whole index. Never an estimated number: a business's address
+     * is not guessed.
+     */
+    fun reverseGeocode(loc: LatLng): String? = nearest(loc, estimate = false)?.address
+
+    /** [reverseGeocode] with what kind of answer it is and the locality filled in
+     *  ([completeAddress]): what a dropped pin reads when the packs name it. Between the nearest
+     *  house and the street it tries an estimated number ([HouseNumberEstimate]). */
+    fun reverseHit(loc: LatLng): ReverseHit? = nearest(loc, estimate = true)?.let { h ->
+        h.copy(address = runCatching { completeAddress(h.address, loc) }.getOrNull() ?: h.address)
+    }
+
+    /** [reverseGeocode]'s scan, with the label as the address; [estimate] widens the box to
+     *  [HouseNumberEstimate.REACH_M] and tries the estimate ([pickReverse]). */
+    private fun nearest(loc: LatLng, estimate: Boolean): ReverseHit? {
+        val dLat = if (estimate) HouseNumberEstimate.REACH_M / 111_320.0 else REV_BOX_DEG
+        val dLng = if (estimate) {
+            HouseNumberEstimate.REACH_M / (111_320.0 * Math.cos(Math.toRadians(loc.lat))).coerceAtLeast(1.0)
+        } else {
+            REV_BOX_DEG
         }
+        val box = arrayOf(
+            (loc.lat - dLat).toString(), (loc.lat + dLat).toString(),
+            (loc.lng - dLng).toString(), (loc.lng + dLng).toString(),
+        )
+        val houses = ArrayList<AddrRow>()
         helper.readableDatabase.rawQuery(
             "SELECT housenumber,street,city,lat,lng FROM addr WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?",
             box,
         ).use { c ->
-            while (c.moveToNext()) considerAddr(c.getString(0), c.getString(1), c.getString(2), c.getDouble(3), c.getDouble(4))
+            while (c.moveToNext()) houses += AddrRow(c.getString(0), c.getString(1), c.getString(2), c.getDouble(3), c.getDouble(4))
         }
         for (pack in OfflinePacks.dbs) {
             runCatching {
@@ -187,41 +211,67 @@ class OfflineAddressStore @Inject constructor(
                         "WHERE a.lat BETWEEN ? AND ? AND a.lng BETWEEN ? AND ?",
                     box,
                 ).use { c ->
-                    while (c.moveToNext()) considerAddr(c.getString(0), c.getString(1), c.getString(2), c.getDouble(3), c.getDouble(4))
+                    while (c.moveToNext()) houses += AddrRow(c.getString(0), c.getString(1), c.getString(2), c.getDouble(3), c.getDouble(4))
                 }
             }
         }
-        bestAddr?.let { return it.second }
-        var bestStreet: Pair<Double, String>? = null
-        fun considerStreet(street: String?, lat: Double, lng: Double) {
-            val d = loc.distanceTo(LatLng(lat, lng))
-            if (d <= REV_STREET_M && (bestStreet == null || d < bestStreet!!.first)) {
-                street?.let { bestStreet = d to it }
+        val streets = lazy {
+            val out = ArrayList<StreetPt>()
+            helper.readableDatabase.rawQuery(
+                "SELECT street,lat,lng FROM street WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?",
+                box,
+            ).use { c ->
+                while (c.moveToNext()) c.getString(0)?.let { out += StreetPt(it, c.getDouble(1), c.getDouble(2)) }
             }
-        }
-        helper.readableDatabase.rawQuery(
-            "SELECT street,lat,lng FROM street WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?",
-            box,
-        ).use { c ->
-            while (c.moveToNext()) considerStreet(c.getString(0), c.getDouble(1), c.getDouble(2))
-        }
-        for (pack in OfflinePacks.dbs) {
-            runCatching {
-                pack.rawQuery(
-                    "SELECT s.street,p.lat,p.lng FROM streetpt p JOIN streetname s ON p.sid=s.sid " +
-                        "WHERE p.lat BETWEEN ? AND ? AND p.lng BETWEEN ? AND ?",
-                    box,
-                ).use { c ->
-                    while (c.moveToNext()) considerStreet(c.getString(0), c.getDouble(1), c.getDouble(2))
+            for (pack in OfflinePacks.dbs) {
+                runCatching {
+                    pack.rawQuery(
+                        "SELECT s.street,p.lat,p.lng FROM streetpt p JOIN streetname s ON p.sid=s.sid " +
+                            "WHERE p.lat BETWEEN ? AND ? AND p.lng BETWEEN ? AND ?",
+                        box,
+                    ).use { c ->
+                        while (c.moveToNext()) c.getString(0)?.let { out += StreetPt(it, c.getDouble(1), c.getDouble(2)) }
+                    }
                 }
             }
+            out
         }
-        return bestStreet?.second
+        return pickReverse(loc, houses, { streets.value }, estimate)
     }
 
     fun streetCount(): Int = helper.readableDatabase
         .rawQuery("SELECT COUNT(*) FROM street", null)
         .use { if (it.moveToFirst()) it.getInt(0) else 0 } + OfflinePacks.count("streetpt")
+
+    /** The names of the streets with a centerline point in a box [radiusM] each way from [loc], from
+     *  this index and every installed pack, [limit] at most. The voice search's sounds-like retry
+     *  reads them (`SoundsLike`). */
+    fun streetNamesNear(loc: LatLng, radiusM: Double, limit: Int = STREET_NAMES_MAX): List<String> {
+        val dLat = radiusM / 111_320.0
+        val dLng = radiusM / (111_320.0 * Math.cos(Math.toRadians(loc.lat))).coerceAtLeast(1.0)
+        val box = arrayOf(
+            (loc.lat - dLat).toString(), (loc.lat + dLat).toString(),
+            (loc.lng - dLng).toString(), (loc.lng + dLng).toString(),
+        )
+        val out = LinkedHashSet<String>()
+        runCatching {
+            helper.readableDatabase.rawQuery(
+                "SELECT DISTINCT street FROM street WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ? LIMIT $limit",
+                box,
+            ).use { c -> while (c.moveToNext()) c.getString(0)?.let { out += it } }
+        }
+        for (pack in OfflinePacks.dbs) {
+            if (out.size >= limit) break
+            runCatching {
+                pack.rawQuery(
+                    "SELECT street FROM streetname WHERE sid IN " +
+                        "(SELECT sid FROM streetpt WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?) LIMIT $limit",
+                    box,
+                ).use { c -> while (c.moveToNext() && out.size < limit) c.getString(0)?.let { out += it } }
+            }
+        }
+        return out.toList()
+    }
 
     /**
      * Forward-geocode a typed address → matching Places (nearest first). Empty if nothing matches.
@@ -232,9 +282,10 @@ class OfflineAddressStore @Inject constructor(
      *  4. nearest point on the street's centerline geometry (works with zero mapped houses).
      */
     fun geocode(query: String, near: LatLng?, limit: Int = 20): List<Place> {
-        val m = HOUSE_STREET.find(query.trim())
-        val houseNo = m?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
-        val streetPart = (m?.groupValues?.get(2) ?: query).substringBefore(',').trim()
+        val trimmed = query.trim()
+        val split = app.vela.core.util.AddressQuery.splitAddress(trimmed)
+        val houseNo = split?.first?.takeIf { it.isNotBlank() }
+        val streetPart = (split?.second ?: trimmed).substringBefore(',').trim()
         // Every word has to be in the street's name, so a town or a half-typed last word matched
         // nothing. The words are tried as typed, then with the last ones dropped (streetWordTries).
         for (words in streetWordTries(streetPart)) {
@@ -263,8 +314,8 @@ class OfflineAddressStore @Inject constructor(
                     return listOf(placeAt(loc, "$houseNo $street", onStreet.firstOrNull()?.city, near, approximate = true))
                 }
             }
-            // (3) nearest mapped house on the street.
-            return onStreet.map { placeAt(LatLng(it.lat, it.lng), addrLabel(it.hn, it.street), it.city, near) }
+            // (3) nearest mapped house on the street (approximate when a specific house number was asked for).
+            return onStreet.map { placeAt(LatLng(it.lat, it.lng), addrLabel(it.hn, it.street), it.city, near, approximate = houseNo != null) }
                 .distinctBy { it.name }
                 .sortedBy { it.distanceMeters ?: Double.MAX_VALUE }
                 .take(limit)
@@ -280,7 +331,7 @@ class OfflineAddressStore @Inject constructor(
         return emptyList()
     }
 
-    private data class AddrRow(val hn: String?, val street: String?, val city: String?, val lat: Double, val lng: Double)
+    internal data class AddrRow(val hn: String?, val street: String?, val city: String?, val lat: Double, val lng: Double)
 
     /** All addr rows matching the street words (no house-number filter) — own index + region packs. */
     private fun query(houseNo: String?, words: List<String>): List<AddrRow> {
@@ -468,8 +519,38 @@ class OfflineAddressStore @Inject constructor(
         }
 
         private const val REV_BOX_DEG = 0.0016 // ~180 m lat/lng box for the reverse-geocode nearest scan
-        private const val REV_ADDR_M = 60.0    // accept a mapped house this close as the POI's address
+        internal const val REV_ADDR_M = 60.0   // accept a mapped house this close as the POI's address
         private const val REV_STREET_M = 150.0 // else fall back to a street name this close
+
+        /**
+         * The reverse answer at [loc] from the scanned [houses] (this index's rows, then each
+         * pack's) and the centerline points [streets], read only when no house is near: the
+         * nearest row within [REV_ADDR_M] with a label (the first of equals), a house when it has
+         * a number and a street; else, with [estimate], [HouseNumberEstimate.at]; else that
+         * number-less row; else the nearest centerline point within [REV_STREET_M].
+         */
+        internal fun pickReverse(loc: LatLng, houses: List<AddrRow>, streets: () -> List<StreetPt>, estimate: Boolean): ReverseHit? {
+            var near: Pair<Double, ReverseHit>? = null
+            for (r in houses) {
+                val d = loc.distanceTo(LatLng(r.lat, r.lng))
+                if (d > REV_ADDR_M || (near != null && d >= near.first)) continue
+                val line = listOfNotNull(r.hn, r.street).joinToString(" ").ifBlank { null }
+                val label = listOfNotNull(line, r.city).joinToString(", ").ifBlank { null } ?: continue
+                val house = !r.hn.isNullOrBlank() && !r.street.isNullOrBlank()
+                near = d to ReverseHit(line ?: label, label, house, if (house) LatLng(r.lat, r.lng) else null)
+            }
+            near?.second?.let { if (it.house || !estimate) return it }
+            val pts = streets()
+            if (estimate) HouseNumberEstimate.at(loc, houses, pts)?.let { return it }
+            near?.let { return it.second }
+            var best: Pair<Double, String>? = null
+            for (p in pts) {
+                val d = loc.distanceTo(LatLng(p.lat, p.lng))
+                if (d <= REV_STREET_M && (best == null || d < best.first)) best = d to p.street
+            }
+            return best?.second?.let { ReverseHit(it, it, house = false, at = null) }
+        }
+        private const val STREET_NAMES_MAX = 5_000 // names handed to the sounds-like retry at most
 
         /**
          * The street words [geocode] tries for [streetPart] (the text after the house number and
@@ -500,16 +581,16 @@ class OfflineAddressStore @Inject constructor(
             "terrace", "circle", "highway", "parkway", "trail", "way", "loop", "route",
         )
 
-        // A query is address-like if it starts with a house number or names a street type. Used to decide
-        // whether to run the geocoder alongside the POI search (so "coffee" doesn't hit the address table).
+        // A query is address-like if it starts with a house number, parses as a street-first
+        // address ("Hauptstraße 42"), or names a street type. Used to decide whether to run the
+        // geocoder alongside the POI search (so "coffee" doesn't hit the address table).
         fun looksLikeAddress(query: String): Boolean {
             val q = query.trim().lowercase()
             if (q.isEmpty()) return false
             if (q.first().isDigit()) return true
-            return STREET_TYPE_WORDS.any { Regex("(^|\\s)$it(\\s|$)").containsMatchIn(q) }
+            if (app.vela.core.util.AddressQuery.parse(query) != null) return true
+            return STREET_TYPE_PATTERNS.any { it.containsMatchIn(q) }
         }
-
-        private val HOUSE_STREET = Regex("^\\s*(\\d+[a-zA-Z]?)\\s+(.+)$")
 
         private val ABBREV = mapOf(
             "st" to "street", "str" to "street", "ave" to "avenue", "av" to "avenue",
@@ -526,6 +607,9 @@ class OfflineAddressStore @Inject constructor(
             "lane", "ln", "court", "ct", "place", "pl", "square", "sq", "terrace", "ter", "circle", "cir",
             "highway", "hwy", "parkway", "pkwy", "trail", "trl", "way", "loop", "route",
         )
+
+        private val STREET_TYPE_PATTERNS: List<Regex> =
+            STREET_TYPE_WORDS.map { Regex("(^|\\s)" + Regex.escape(it) + "(\\s|$)") }
 
         /** Lowercase, strip punctuation, expand each abbreviation to its full form → space-joined words.
          *  Applied identically to the stored street and the query so they line up regardless of how the

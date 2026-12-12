@@ -2,16 +2,22 @@ package app.vela.ui
 
 import android.content.Context
 import androidx.compose.runtime.mutableStateOf
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
  * Distance-unit preference. Backed by Compose state so reads inside composables
  * (via [formatDistance]) recompose when it flips, and persisted so it sticks.
- * Defaults to imperial where roads are signed in miles (US, UK, Liberia, Myanmar), metric elsewhere.
+ * Defaults to imperial where roads are signed in miles (`RegionRules.MILES`), metric elsewhere.
  */
 object Units {
     val imperial = mutableStateOf(false)
+
+    /** The phone's region ("US", "GB"), or null when it gives none: the speed sign's look follows
+     *  it (`RegionRules.rectangleSpeedSign`). */
+    @Volatile var region: String? = null
+        private set
 
     fun init(context: Context) {
         // The DEVICE's locale, not the JVM default: AppLocale.wrap runs before this (in
@@ -20,7 +26,9 @@ object Units {
         // the moment its owner touched the language picker (seen on the P4a, 2026-09-12).
         val country = android.content.res.Resources.getSystem().configuration.locales.get(0)?.country
             ?: Locale.getDefault().country
-        val default = country in setOf("US", "GB", "LR", "MM")
+        region = country?.takeIf { it.isNotBlank() }
+        app.vela.core.nav.RegionRules.phone = region
+        val default = app.vela.core.nav.RegionRules.milesByDefault(country)
         imperial.value = prefs(context).getBoolean(KEY, default)
     }
 
@@ -36,8 +44,11 @@ object Units {
 fun formatDistance(meters: Double): String =
     if (Units.imperial.value) {
         val feet = meters * 3.28084
+        val yards = meters * 1.09361
         // Google-style feet: 50 ft steps at/above 100 ft, 10 ft steps below (min 10, never "0 ft").
-        if (feet < 1000) "${if (feet < 100) maxOf(10, (feet / 10).roundToInt() * 10) else (feet / 50).roundToInt() * 50} ft"
+        // On a UK phone yards, in the same steps (`RegionRules.ukEnglish`).
+        if (feet < 1000 && app.vela.core.nav.RegionRules.ukEnglish()) "${if (yards < 100) maxOf(10, (yards / 10).roundToInt() * 10) else (yards / 50).roundToInt() * 50} yd"
+        else if (feet < 1000) "${if (feet < 100) maxOf(10, (feet / 10).roundToInt() * 10) else (feet / 50).roundToInt() * 50} ft"
         else String.format(Locale.US, "%.1f mi", meters / 1609.344)
     } else {
         if (meters < 1000) "${meters.roundToInt()} m"
@@ -85,6 +96,39 @@ fun formatDuration(seconds: Double): String {
     return if (m == 0) "$h h" else "$h h $m min"
 }
 
+/** [formatDuration] for the voice, in words: the voice read "6 h 16 min" letter by letter.
+ *  English says "6 hours 16 minutes" ("1 minute" under a minute); other languages take the
+ *  platform's full unit names ("6 Stunden, 16 Minuten"), the short form if that fails. */
+fun spokenDuration(seconds: Double, locale: Locale = AppLocale.effective()): String {
+    val totalMin = (seconds / 60.0).roundToInt().coerceAtLeast(1)
+    val h = totalMin / 60
+    val m = totalMin % 60
+    if (locale.language != "en") {
+        runCatching {
+            val f = android.icu.text.MeasureFormat.getInstance(locale, android.icu.text.MeasureFormat.FormatWidth.WIDE)
+            val hours = android.icu.util.Measure(h, android.icu.util.MeasureUnit.HOUR)
+            val mins = android.icu.util.Measure(m, android.icu.util.MeasureUnit.MINUTE)
+            return when {
+                h == 0 -> f.formatMeasures(mins)
+                m == 0 -> f.formatMeasures(hours)
+                else -> f.formatMeasures(hours, mins)
+            }
+        }
+        return formatDuration(seconds)
+    }
+    fun n(v: Int, one: String) = if (v == 1) "1 $one" else "$v ${one}s"
+    return when {
+        h == 0 -> n(m, "minute")
+        m == 0 -> n(h, "hour")
+        else -> n(h, "hour") + " " + n(m, "minute")
+    }
+}
+
+/** [cents] as Canadian dollars in the app language: "$4.40", or "4,40 $" in French. */
+fun formatCad(cents: Int): String {
+    val locale = if (AppLocale.effective().language == "fr") Locale.CANADA_FRENCH else Locale.CANADA
+    return java.text.NumberFormat.getCurrencyInstance(locale).format(cents / 100.0)
+}
 /** Current speed as a (value, unit) pair for the speedometer, e.g. (65, "mph") —
  *  imperial vs metric follows the [Units] preference. */
 fun formatSpeed(metersPerSecond: Float): Pair<Int, String> =
@@ -121,6 +165,8 @@ object Clock24 {
         }
         on.value = v
         app.vela.core.data.ClockFormat.use24h = v
+        // The in-app language once AppLocale.wrap has run; refreshed on every resume.
+        app.vela.core.data.ClockFormat.locale = Locale.getDefault()
     }
 
     fun set(context: Context, value: String) {
@@ -129,12 +175,19 @@ object Clock24 {
     }
 }
 
+/** The 12 or 24 hour clock chosen ([Clock24]) in [locale]'s own pattern
+ *  ([app.vela.core.data.ClockFormat.pattern]), so the day period sits where the language puts it:
+ *  "7:30 PM", "下午7:30". */
+internal fun clockTimeFormatter(
+    use24h: Boolean = Clock24.on.value,
+    locale: Locale = Locale.getDefault(),
+): DateTimeFormatter = app.vela.core.data.ClockFormat.formatter(use24h, locale)
+
 /** Wall-clock arrival time for a trip [remainingSeconds] from now, e.g. "7:42 PM" or "19:42",
  *  following the device's 12/24-hour setting, the way Google shows ETA during navigation. */
 fun formatArrivalClock(remainingSeconds: Double): String {
     val arrival = (DemoClock.now()?.toLocalTime() ?: java.time.LocalTime.now()).plusSeconds(remainingSeconds.toLong())
-    val fmt = if (Clock24.on.value) java.time.format.DateTimeFormatter.ofPattern("HH:mm")
-        else java.time.format.DateTimeFormatter.ofLocalizedTime(java.time.format.FormatStyle.SHORT)
+    val fmt = clockTimeFormatter()
     return arrival.format(fmt)
 }
 
@@ -142,15 +195,13 @@ fun formatArrivalClock(remainingSeconds: Double): String {
  *  setting, like [formatArrivalClock]. */
 fun formatClock(epochMs: Long): String {
     val t = java.time.Instant.ofEpochMilli(epochMs).atZone(java.time.ZoneId.systemDefault()).toLocalTime()
-    val fmt = if (Clock24.on.value) java.time.format.DateTimeFormatter.ofPattern("HH:mm")
-        else java.time.format.DateTimeFormatter.ofLocalizedTime(java.time.format.FormatStyle.SHORT)
+    val fmt = clockTimeFormatter()
     return t.format(fmt)
 }
 
-/** "Sep 7, 7:42 PM" / "7 Sep, 19:42": a saved trip's or log's timestamp in the device's own date
- *  and time formats. */
-fun formatDateTime(context: Context, epochMs: Long): String {
-    val d = java.util.Date(epochMs)
-    return android.text.format.DateFormat.getMediumDateFormat(context).format(d) + ", " +
-        android.text.format.DateFormat.getTimeFormat(context).format(d)
-}
+/** "Sep 7, 2026, 7:42 PM" / "7 Sep 2026, 19:42": a saved trip's or log's timestamp in the
+ *  language's own date and time pattern, on the clock chosen ([Clock24]). [withYear] false drops
+ *  the year. */
+fun formatDateTime(@Suppress("UNUSED_PARAMETER") context: Context, epochMs: Long, withYear: Boolean = true): String =
+    java.time.Instant.ofEpochMilli(epochMs).atZone(java.time.ZoneId.systemDefault())
+        .format(app.vela.core.data.ClockFormat.formatter(Clock24.on.value, Locale.getDefault(), if (withYear) "yMMMd" else "MMMd"))

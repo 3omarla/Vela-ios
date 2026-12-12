@@ -83,6 +83,92 @@ class TripScrubTest {
         assertTrue("and most of it", kept.size > 50)
     }
 
+    @Test fun `a trip with no destination in its header still loses the arrival`() {
+        // A drive recorded with no META destination, ended 5.6 km short of where it was going: the
+        // arrival step and its spoken line are far from either end of the fixes.
+        val n = 400
+        val poly = (0 until n).map { LatLng(originLat, originLng + step * it) }
+        val csv = buildString {
+            append("META,Location test,1756700000000,,,2770\n")
+            append(
+                TripLog.encodeRoute(
+                    Route(
+                        poly,
+                        listOf(
+                            RouteLeg(
+                                11000.0, 600.0, null,
+                                listOf(
+                                    Maneuver(ManeuverType.DEPART, "Head east on Sesame Street", poly.first(), 100.0, 0.0),
+                                    Maneuver(ManeuverType.TURN_RIGHT, "Turn right onto Midpoint Road", poly[100], 100.0, 0.0),
+                                    Maneuver(ManeuverType.ARRIVE, "Arrive at 1451 W Covell Blvd", poly.last(), 0.0, 0.0),
+                                ),
+                            ),
+                        ),
+                        11000.0, 600.0, null,
+                    ),
+                    "start",
+                ),
+            )
+            for (k in 0 until 200) append("$originLat,${originLng + step * k},${1756700000000L + k * 1000},90,15,0,4.0\n")
+        }
+        val r = scrub(csv)!!
+        assertTrue(r.csv, !r.csv.contains("1451 W Covell"))
+        assertTrue("the middle step stays", r.csv.contains("Midpoint Road"))
+        val route = TripLog.parseRoute(r.csv.split('\n'))!!
+        assertTrue(route.polyline.none { dist(it, poly.last()) <= 400.0 })
+    }
+
+    @Test fun `a coarse first or last fix does not move the trimmed end away from the real one`() {
+        // A location test, or a drive started in a garage: the first fix line is a cell fix 1.5 km
+        // away and the last a Wi-Fi fix 900 m away. The GPS fixes at the real ends are trimmed.
+        val n = 200
+        val csv = buildString {
+            append("META,Location test,1756700000000,,,2770\n")
+            append("${originLat + 0.0135},$originLng,1756699999000,0,0,0,1500.0,network\n")
+            for (i in 0 until n) append("$originLat,${originLng + step * i},${1756700000000L + i * 1000},90,15,0,4.0,gps\n")
+            append("${originLat - 0.008},${originLng + step * (n - 1)},${1756700000000L + n * 1000},0,0,0,40.0,network\n")
+        }
+        val r = scrub(csv)!!
+        val pts = TripLog.parsePoints(r.csv.split('\n'))
+        val start = LatLng(originLat, originLng)
+        val end = LatLng(originLat, originLng + step * (n - 1))
+        assertTrue("no fix near the real start", pts.none { dist(it.latLng, start) <= 400.0 })
+        assertTrue("no fix near the real end", pts.none { dist(it.latLng, end) <= 400.0 })
+        assertTrue("the middle stays", pts.size > 100)
+    }
+
+    /** [trip] with each fix's wall time written beside its own, the phone's clock [aheadMs] ahead
+     *  of the satellites'. */
+    private fun tripWithWallClock(aheadMs: Long): String = trip().lines().joinToString("\n") { line ->
+        val f = line.split(',')
+        if (f.size == 7 && f[0].toDoubleOrNull() != null) {
+            val t = f[2].toLong()
+            "$line,gps,0,,,,,,${t + aheadMs}"
+        } else line
+    }
+
+    @Test fun `spoken lines are judged on the clock they were written on`() {
+        // The phone's clock is 10 s ahead of the GPS. "Head east" is spoken at the eighth fix, 220 m
+        // from the start: on the fixes' own clock that reads as 18 s in, beside a kept fix.
+        val csv = tripWithWallClock(10_000).replace(
+            "S,1756700000000,Head east on Sesame Street",
+            "S,1756700018000,Head east on Sesame Street",
+        ).replace(
+            "S,1756700100000,Turn right onto Midpoint Road",
+            "S,1756700110000,Turn right onto Midpoint Road",
+        )
+        val r = scrub(csv)!!
+        assertTrue(r.csv, !r.csv.contains("Sesame Street"))
+        assertTrue("the middle line stays", r.csv.contains("Midpoint Road"))
+        // The shared copy carries no wall time either.
+        assertTrue("no absolute time survives", !r.csv.contains("17567"))
+    }
+
+    @Test fun `the kept times handed to the nav trace are on the phone's clock`() {
+        val r = scrub(tripWithWallClock(10_000))!!
+        assertEquals(1756700000000L + 15 * 1000 + 10_000, r.keptFixTimes.first())
+    }
+
     @Test fun `the ends of the drive are gone entirely`() {
         val r = scrub()!!
         assertTrue("something must survive", r.fixesAfter > 0)
@@ -233,6 +319,58 @@ class TripScrubTest {
         val r = TripScrub.scrub(csv, radiusM = 400.0, extraZones = listOf(mid))!!
         assertTrue(!r.csv.contains("Zone Street"))
         assertTrue("a spoken line beside a surviving fix stays", r.csv.contains("Midpoint Road") || r.spokenDropped >= 3)
+    }
+
+    /** [trip] with a walk's records after each fix: the dot's position and one step. Between
+     *  [gapFrom] and [gapTo] (fix numbers) the GPS is gone and only the steps are written. */
+    private fun walk(n: Int = 200, gapFrom: Int = -1, gapTo: Int = -1) = buildString {
+        for (line in trip(n).split('\n').filter { it.isNotBlank() }) {
+            val f = line.split(',')
+            val t = f.getOrNull(2)?.toLongOrNull()
+            if (f[0].toDoubleOrNull() != null && t != null) {
+                val i = ((t - 1756700000000L) / 1000).toInt()
+                if (i !in gapFrom until gapTo) {
+                    append(line).append('\n')
+                    append("N,${t + 5}," + TripLog.inputPayload('w', 5, LatLng(originLat, originLng + step * i), null, 4.0, 90.0) + "\n")
+                }
+                append("W,${t + 500},0.550,91.0,0.70\n")
+            } else append(line).append('\n')
+        }
+    }
+
+    @Test fun `a walk keeps its steps and dot positions beside the kept fixes`() {
+        val r = TripScrub.scrub(walk())!!
+        val lines = r.csv.lines()
+        val n = lines.filter { it.startsWith("N,") }
+        val w = lines.filter { it.startsWith("W,") }
+        assertEquals(r.fixesAfter, n.size)
+        assertEquals(r.fixesAfter, w.size)
+        val start = LatLng(originLat, originLng)
+        val end = LatLng(originLat, originLng + step * 199)
+        val inputs = TripLog.parse(r.csv).inputs
+        assertTrue(inputs.all { dist(it.latLng, start) > 400.0 && dist(it.latLng, end) > 400.0 })
+        assertEquals("a step's time rebases with its fix", "500", w.first().split(',')[1])
+    }
+
+    @Test fun `a walk's records inside a mid-trip private zone go with its fixes`() {
+        val mid = LatLng(originLat, originLng + step * 100)
+        val r = TripScrub.scrub(walk(), radiusM = 400.0, extraZones = listOf(mid))!!
+        val inputs = TripLog.parse(r.csv).inputs
+        assertTrue(inputs.isNotEmpty())
+        assertTrue(inputs.none { dist(it.latLng, mid) <= 400.0 })
+        assertEquals(r.fixesAfter, r.csv.lines().count { it.startsWith("W,") })
+    }
+
+    @Test fun `steps far from any kept fix are dropped`() {
+        // No fix for 20 s in the middle of the walk: the steps there trace a path no kept fix
+        // pins down, so only those within EVENT_NEAR_MS of one stay.
+        val r = TripScrub.scrub(walk(gapFrom = 90, gapTo = 110))!!
+        val keptTimes = TripLog.parsePoints(r.csv.split('\n')).map { it.t }
+        val steps = r.csv.lines().filter { it.startsWith("W,") }.map { it.split(',')[1].toLong() }
+        assertTrue(steps.all { s -> keptTimes.any { kotlin.math.abs(it - s) <= TripScrub.EVENT_NEAR_MS } })
+        // Steps land half a second after each whole second: 1.5 and 2.5 s after the last fix
+        // before the gap, and 2.5, 1.5 and 0.5 s before the first one after it.
+        assertEquals(r.fixesAfter + 5, steps.size)
     }
 
     @Test fun `a route block trimmed to nothing takes its totals and maneuvers with it`() {

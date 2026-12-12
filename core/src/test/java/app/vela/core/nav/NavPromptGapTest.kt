@@ -43,7 +43,7 @@ class NavPromptGapTest {
         val (s1, e1) = NavEngine.update(route, state, north(b, -170.0), speedMps = 13.0)
         state = s1
         assertEquals(1, spoken(e1).size)
-        assertTrue(spoken(e1)[0].text, spoken(e1)[0].text.startsWith("In 170 meters, Turn left"))
+        assertTrue(spoken(e1)[0].text, spoken(e1)[0].text.startsWith("In 170 meters, turn left"))
         // 150 m, the near band, 1.5 s later: nothing, the line just said covers it.
         val (s2, e2) = NavEngine.update(route, state, north(b, -150.0), speedMps = 13.0)
         state = s2
@@ -72,9 +72,9 @@ class NavPromptGapTest {
         val lanes = listOf(Lane(listOf("straight"), valid = false), Lane(listOf("straight", "slight right"), valid = true))
         val ramp = Maneuver(ManeuverType.RAMP_RIGHT, "Take the ramp on the right toward I 80 West: Sacramento, Davis", b, 300.0, 20.0, lanes = lanes)
         val route = route(ramp)
-        // Far out the whole sign is said.
+        // Its one approach line, about 15 s out (200 m at 15 m/s), says the whole sign.
         var state = NavEngine.update(route, NavState(), a, speedMps = 15.0).first
-        val (_, far) = NavEngine.update(route, state, north(b, -400.0), speedMps = 15.0)
+        val (_, far) = NavEngine.update(route, state, north(b, -195.0), speedMps = 15.0)
         assertEquals(1, spoken(far).size)
         assertTrue(spoken(far)[0].text, spoken(far)[0].text.contains("right lane") && spoken(far)[0].text.contains("toward I 80 West"))
         // Entering the step 107 m out at 15 m/s, the line at the turn comes in under 5 s: the

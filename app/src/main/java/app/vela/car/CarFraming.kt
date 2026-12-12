@@ -72,6 +72,81 @@ internal object CarFraming {
         val d = cameraDistancePx(heightPx)
         return d * tan(p - atan((d * sin(p) - aheadPx) / (d * cos(p))))
     }
+
+    /**
+     * The zoom that fits a north-up box into a [visW] by [visH] pixel area with [FIT_MARGIN] to
+     * spare, on MapLibre's 512 px tiles. The zoom used to come from the box's span alone, the same
+     * on every screen: an 800 by 480 unit's preview put most of the route under the card, and a
+     * wide one showed it small.
+     */
+    fun fitZoom(minLat: Double, maxLat: Double, minLng: Double, maxLng: Double, visW: Double, visH: Double): Double {
+        fun mercY(lat: Double): Double {
+            val r = Math.toRadians(lat.coerceIn(-85.0, 85.0))
+            return kotlin.math.ln(kotlin.math.tan(Math.PI / 4 + r / 2)) / (2 * Math.PI)
+        }
+        val dx = ((maxLng - minLng) / 360.0).coerceAtLeast(MIN_FRACTION)
+        val dy = kotlin.math.abs(mercY(maxLat) - mercY(minLat)).coerceAtLeast(MIN_FRACTION)
+        val zx = kotlin.math.log2(visW * FIT_MARGIN / (512.0 * dx))
+        val zy = kotlin.math.log2(visH * FIT_MARGIN / (512.0 * dy))
+        return minOf(zx, zy).coerceIn(3.0, 16.0)
+    }
+
+    /** The share of the visible area the fitted box may take. */
+    const val FIT_MARGIN = 0.8
+    /** A box narrower than this share of the world (about 30 m) fits as if it were this wide. */
+    private const val MIN_FRACTION = 7.5e-7
+
+    /**
+     * Vertical top and bottom bounds `(topY, botY)` for the road-ahead bar on the car surface, or
+     * null when there is not enough room: centered in the corner area from [visTop] to
+     * [visBottom], the part of the map no host card covers. The open band between a turn card and
+     * an ETA card along the surface's left wall is not used: its height follows the cards (a turn
+     * card grows with lanes and its next step), and on an 800 by 480 screen the ETA card covered
+     * the bar's end there.
+     */
+    fun routeBarBounds(visTop: Float, visBottom: Float, k: Float): Pair<Float, Float>? {
+        val topAvail = visTop + 14f * k
+        val botAvail = visBottom - 28f * k
+        val availH = botAvail - topAvail
+        val minH = 100f * k
+        if (availH < minH) return null
+        val barH = (availH * 0.78f).coerceIn(minH, 320f * k)
+        val topY = topAvail + (availH - barH) * 0.5f
+        return topY to (topY + barH)
+    }
+
+    data class CorridorFetchPlan(
+        val fetchControls: Boolean,
+        val fetchCams: Boolean,
+    )
+
+    /** Decide which corridor datasets still need loading for [key], throttling retries independently
+     *  so a camera fetch failure or late toggle does not share or block controls completion. */
+    fun planCorridorFetch(
+        key: String,
+        controlsDoneKey: String?,
+        camsDoneKey: String?,
+        controlsTryMs: Long,
+        camsTryMs: Long,
+        nowMs: Long,
+        jobActive: Boolean,
+        allowLive: Boolean,
+        camsEnabled: Boolean,
+        retryMs: Long = 60_000L,
+    ): CorridorFetchPlan {
+        if (jobActive) return CorridorFetchPlan(fetchControls = false, fetchCams = false)
+        val needControls = controlsDoneKey != key
+        val needCams = camsEnabled && allowLive && camsDoneKey != key
+        val dueControls = needControls && (controlsTryMs == 0L || nowMs - controlsTryMs >= retryMs)
+        val dueCams = needCams && (camsTryMs == 0L || nowMs - camsTryMs >= retryMs)
+        return CorridorFetchPlan(fetchControls = dueControls, fetchCams = dueCams)
+    }
+
+    /** True when the active route's polyline actually changed and cached route-bar marks/key must be invalidated. */
+    fun shouldResetRouteBarMarks(
+        cachedPoly: List<app.vela.core.model.LatLng>?,
+        currentPoly: List<app.vela.core.model.LatLng>,
+    ): Boolean = cachedPoly == null || (cachedPoly !== currentPoly && cachedPoly != currentPoly)
 }
 
 /**
@@ -103,6 +178,7 @@ internal class FrontClip(private val lat: Double, private val lng: Double, beari
         val b = behindM(bLat, bLng) - limitM
         return if (a == b) 0.0 else (a / (a - b)).coerceIn(0.0, 1.0)
     }
+
 
     private companion object { const val M_PER_DEG = 111_320.0 }
 }

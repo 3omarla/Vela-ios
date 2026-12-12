@@ -34,11 +34,64 @@ class VoiceGuide @Inject constructor(
     /** Speech-rate multiplier (1.0 = normal, >1 = faster), settable live from Settings. Applied to the
      *  Android TextToSpeech engine; the neural voice reads its own `voice_speed` pref per utterance. */
     @Volatile private var speechRate = 0.97f
-    // Guidance volume (issue #245). The system-TTS path can only ATTENUATE (Android's
-    // KEY_PARAM_VOLUME caps at 1.0); the boost tiers act on the neural voice's own PCM.
+    // Guidance volume (issue #245). The neural voice scales its own PCM. A system engine takes
+    // KEY_PARAM_VOLUME at Normal and below, and the louder steps through [boostSessionFor].
     @Volatile private var volume = 1.0f
     fun setVolume(v: Float) {
         volume = v.coerceIn(0.2f, 3.0f)
+        if (SystemVoiceBoost.gainMb(volume) == 0) synchronized(boostLock) { releaseBoostLocked() }
+    }
+
+    // The louder steps on a system engine (issue #979): the framework clips KEY_PARAM_VOLUME to
+    // 0..1, so a line above Normal plays on an audio session of Vela's (KEY_PARAM_SESSION_ID) that
+    // a LoudnessEnhancer sits on. The engine's TextToSpeechService makes one AudioTrack per
+    // utterance on the session it is given, and the session's effect applies to each of them.
+    private val boostLock = Any()
+    private var boost: android.media.audiofx.LoudnessEnhancer? = null
+    private var boostSession = 0
+    private var boostMb = 0
+    // The device has no enhancer to make: stop asking until the engine is shut down.
+    private var boostUnavailable = false
+
+    /** The audio session a system engine's line at [setting] plays on, with the enhancer set to
+     *  that step's gain ([SystemVoiceBoost.gainMb]). 0 at Normal and below, or when no enhancer can
+     *  be made or set: the line then plays as it always did, at full engine volume. */
+    private fun boostSessionFor(setting: Float): Int {
+        val mb = SystemVoiceBoost.gainMb(setting)
+        if (mb <= 0) return 0
+        synchronized(boostLock) {
+            if (boostUnavailable) return 0
+            val fx = boost ?: run {
+                val session = audioManager?.let { am -> runCatching { am.generateAudioSessionId() }.getOrNull() }
+                val made = session?.takeIf { it > 0 }?.let { s -> runCatching { android.media.audiofx.LoudnessEnhancer(s) }.getOrNull() }
+                if (session == null || made == null) {
+                    boostUnavailable = true
+                    runCatching { android.util.Log.i("VelaDirections", "voice: no loudness enhancer, the system voice plays at full engine volume") }
+                    return 0
+                }
+                boostSession = session
+                boostMb = 0
+                made.also { boost = it }
+            }
+            val set = runCatching {
+                if (mb != boostMb) { fx.setTargetGain(mb); boostMb = mb }
+                fx.setEnabled(true) == android.media.audiofx.AudioEffect.SUCCESS
+            }.getOrDefault(false)
+            if (!set) {
+                // A dead handle (the audio server restarted) or lost control: drop it, the next
+                // line makes a new one.
+                releaseBoostLocked()
+                return 0
+            }
+            return boostSession
+        }
+    }
+
+    private fun releaseBoostLocked() {
+        boost?.let { runCatching { it.release() } }
+        boost = null
+        boostSession = 0
+        boostMb = 0
     }
     fun setRate(rate: Float) {
         speechRate = rate.coerceIn(0.5f, 2.0f)
@@ -106,6 +159,14 @@ class VoiceGuide @Inject constructor(
                 }
                 val gap = ShortArray(sr * 30 / 1000)
                 val pcm = notes.map { (hz, ms) -> tone(hz, ms) }.reduce { a, b -> a + gap + b }
+                // A car app that takes Vela's voice plays the chime too (CarVoice).
+                CarVoice.sink()?.let { sink ->
+                    val f = FloatArray(pcm.size) { pcm[it] / 32768f }
+                    if (sink.write(f, 0, f.size, sr)) {
+                        sink.finish()
+                        return@runCatching
+                    }
+                }
                 val track = android.media.AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
@@ -173,6 +234,9 @@ class VoiceGuide @Inject constructor(
     @Volatile private var focusHeld = false // do we currently hold audio focus? (so a new prompt during
                                             // the release-hold window doesn't needlessly re-request)
     private val focusHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    // A line waiting out its focus lead (see afterFocusLead) is dropped by stop(), so a mute
+    // pressed during the wait silences it like the line already playing.
+    private val lead = FocusLead { ms, block -> focusHandler.postDelayed(block, ms) }
     // Abandon focus a beat AFTER the last prompt ends (see releaseFocus) rather than instantly, so the
     // driver's music stays ducked CONTINUOUSLY across closely-spaced prompts instead of snapping back to
     // full between them — the "didn't reliably duck / not ducking enough" bug.
@@ -184,6 +248,7 @@ class VoiceGuide @Inject constructor(
         // listener at all, so Vela kept announcing turns over ringing and active calls. The
         // next scheduled prompt re-fires naturally once the call releases focus.
         if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            lead.stop()
             tts?.stop()
             neural?.stop()
             focusHandler.removeCallbacks(abandonFocusRunnable)
@@ -209,10 +274,9 @@ class VoiceGuide @Inject constructor(
      *  on a transient duck (podcast and audiobook apps do, by Android's own guidance) takes a few
      *  hundred milliseconds to stop, and the first word used to land on top of the music (user
      *  2026-09-19, "pause music a little early"). A fresh grant means nothing of ours is
-     *  speaking, so nothing waits on an interrupt behind the delay. */
-    private fun afterFocusLead(fresh: Boolean, go: () -> Unit) {
-        if (fresh) focusHandler.postDelayed(go, FOCUS_LEAD_MS) else go()
-    }
+     *  speaking, so nothing waits on an interrupt behind the delay. A [stop] (a mute) during the
+     *  wait drops the line; its focus was already given back by [releaseAllFocus]. */
+    private fun afterFocusLead(fresh: Boolean, go: () -> Unit) = lead.run(fresh, FOCUS_LEAD_MS, go)
 
     private fun releaseFocus() {
         synchronized(focusLock) {
@@ -234,6 +298,12 @@ class VoiceGuide @Inject constructor(
             abandonFocus()
         }
     }
+
+    /** Whether [init] has already run for [enginePackage]: calling it again would change nothing,
+     *  and on the system path it would still stop the neural voice first. */
+    fun initedFor(enginePackage: String?): Boolean =
+        if (enginePackage != null && enginePackage.startsWith("vela.")) useNeural && currentEngine == enginePackage
+        else !useNeural && tts != null && currentEngine == enginePackage
 
     /** Initialize, or **re-initialize** if [enginePackage] differs from the engine
      *  currently loaded — so picking a different engine in Settings actually takes
@@ -275,12 +345,17 @@ class VoiceGuide @Inject constructor(
             override fun onStart(utteranceId: String?) {}
             // The lead-in silence before a line (issue #802) has no focus of its own: its
             // callbacks are skipped, so focus follows the words.
-            override fun onDone(utteranceId: String?) { if (!isLead(utteranceId)) releaseFocus() }
+            override fun onDone(utteranceId: String?) {
+                if (isCar(utteranceId)) carRendered(utteranceId!!) else if (!isLead(utteranceId)) releaseFocus()
+            }
             // QUEUE_FLUSH fires onStop (not onDone) for the flushed utterance — without this
             // override every interrupt stranded a refcount and focus never released.
-            override fun onStop(utteranceId: String?, interrupted: Boolean) { if (!isLead(utteranceId)) releaseFocus() }
+            override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                if (isCar(utteranceId)) carDropped(utteranceId!!) else if (!isLead(utteranceId)) releaseFocus()
+            }
             @Deprecated("deprecated") override fun onError(utteranceId: String?) {
                 if (isLead(utteranceId)) return
+                if (isCar(utteranceId)) { carDropped(utteranceId!!); return }
                 working = false // the engine accepted text but couldn't synthesize it
                 releaseFocus()
             }
@@ -307,6 +382,17 @@ class VoiceGuide @Inject constructor(
         // language it has no voice for.
         t.setSpeechRate(speechRate)
         t.setPitch(1.0f)
+        // Labeled as navigation guidance, as the focus request and Vela's own voice are (issue
+        // #949). Unlabeled, the engine played as music: a car or a projection app routing audio by
+        // usage mixed the prompts into the music instead of ducking it.
+        runCatching {
+            t.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+        }
         systemReady = true
         systemInitFailed = false
         lastSystemLang = null // force setLanguage on the first utterance
@@ -325,6 +411,16 @@ class VoiceGuide @Inject constructor(
         pending.clear()
         last?.let { (text, interrupt) -> speakNow(text, interrupt) }
     }
+
+    /** The engine's default voice, which is the one chosen in its own settings, when it speaks
+     *  language [t], works offline and is installed; else null. */
+    private fun ownVoice(t: TextToSpeech, lang: String): android.speech.tts.Voice? = runCatching {
+        t.defaultVoice?.takeIf {
+            it.locale.language == Locale.forLanguageTag(lang).language &&
+                !it.isNetworkConnectionRequired &&
+                it.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) != true
+        }
+    }.getOrNull()
 
     /** Pick the highest-quality voice for [lang] that works offline — engines
      *  often default to a low-quality or download-required voice; this lifts
@@ -377,9 +473,13 @@ class VoiceGuide @Inject constructor(
      *  this so a shared drive shows what was said, verbatim, at what time. Set by `:app`. */
     var onSpoken: ((String) -> Unit)? = null
 
+    /** Fired instead of [onSpoken] for a line guidance would have said with the voice muted or on
+     *  alerts only, so a trip still shows what the drive meant to say. */
+    var onMuted: ((String) -> Unit)? = null
+
     /** Fired beside [onSpoken] on every line guidance actually speaks. The nav service taps this
-     *  to pop a visible heads-up of the turn while the app is backgrounded - a separate slot so
-     *  it can't clobber the trip recorder's hook (each is set by a different `:app` owner). */
+     *  to drop the drive's card down as a banner while the app is backgrounded - a separate slot
+     *  so it can't clobber the trip recorder's hook (each is set by a different `:app` owner). */
     var onPromptAlert: (() -> Unit)? = null
 
     /** Real romanized road names (local name -> Latin, from the basemap's name:latin), set by `:app`
@@ -387,13 +487,34 @@ class VoiceGuide @Inject constructor(
      *  foreign street; empty by default so nothing changes without it (issue #184). */
     @Volatile var roadNameLatin: Map<String, String> = emptyMap()
 
+    /** The drive's route's own Latin names (`Route.roadNamesLatin`), read at each line and laid
+     *  over [roadNameLatin]: `NavSession` sets it, so a drive with no phone screen open (one started
+     *  from the car) says them too. */
+    @Volatile var routeNameLatin: () -> Map<String, String> = { emptyMap() }
+    private val latinMerge = SpokenScript.Merged()
+
+    /** The dictionary a line is said with: [roadNameLatin] with the route's names on top. */
+    private fun latin(): Map<String, String> = latinMerge.of(roadNameLatin, routeNameLatin())
+
     // Bumped by stop()/a new opener so a deferred nav-start opener (see speakOpener) that is still
     // waiting for its road name to romanize gets canceled instead of speaking into a dead session.
     @Volatile private var openerToken = 0
+    // Lines asked to be spoken with the voice on, so a waiting opener can tell one came first.
+    @Volatile private var linesSpoken = 0
     private val OPENER_MAX_WAIT_MS = 2500L // cap the nav-start opener's wait for its romanized road name
 
+    /** When the last line was asked of [speak] past the mute gate (`elapsedRealtime`), 0 before
+     *  the first. A developer's [interject] does not count. */
+    @Volatile var lastLineAt = 0L
+        private set
+
     fun speak(text: String, interrupt: Boolean = false, ignoreMute: Boolean = false) {
-        if (muted && !ignoreMute) return
+        if (muted && !ignoreMute) {
+            runCatching { onMuted?.invoke(text) }
+            return
+        }
+        linesSpoken++
+        lastLineAt = SystemClock.elapsedRealtime()
         // The line itself, only when a developer asks (adb shell setprop log.tag.VelaSpeak DEBUG):
         // it names stops and streets, which no log carries otherwise.
         runCatching { if (android.util.Log.isLoggable("VelaSpeak", android.util.Log.DEBUG)) android.util.Log.d("VelaSpeak", text) }
@@ -406,21 +527,59 @@ class VoiceGuide @Inject constructor(
         speakNow(text, interrupt)
     }
 
+    /** Says [text] for a developer (the adb `say` command, SPEC 14.2): the guidance voice, its
+     *  audio focus and its ducking, queued behind a line already playing and never cutting one off.
+     *  A guidance line that interrupts (the turn itself) cuts it as it cuts any queued line. Heard
+     *  with the voice muted, as [test] is. Not handed to [onSpoken] or [onPromptAlert], so a
+     *  trip's spoken lines stay guidance only, and logged by its length, never its text. False when
+     *  no voice is ready yet: the line then waits as a guidance line would. */
+    fun interject(text: String): Boolean {
+        runCatching { android.util.Log.i("VelaSpeak", "interject: ${text.length} letters") }
+        if (!ready) {
+            pending.addLast(text to false)
+            return false
+        }
+        speakNow(text, interrupt = false)
+        return true
+    }
+
     /** Get [text] ready to speak ahead of time (the drive's opener, prepared while the route preview
      *  is up), so the line needs no synthesis when it is spoken. Only the neural voice can keep
      *  audio; the same voice choice and text changes as [speakNow], so the prepared line matches. */
     fun prepare(text: String, onDone: () -> Unit = {}) {
-        val t = targetLang()
-        val n = neural
-        // Before the first drive nothing is initialized yet (init runs at Start) and [neural] is
-        // the chosen voice; once a system engine is the active one, there is nothing to prepare.
-        if (muted || n == null || (currentEngine != null && !useNeural) ||
-            !(n.voiceLanguage.let { it == null || it == t } || n.voiceFor(t))
-        ) { onDone(); return }
-        n.prepare(forSpeech(SpokenScript.forVoice(text, n.voiceLanguage ?: t, roadNameLatin)), onDone)
+        val n = preparer() ?: run { onDone(); return }
+        logPrepare(text)
+        n.prepare(forSpeech(SpokenScript.forVoice(text, n.voiceLanguage ?: targetLang(), latin())), onDone)
     }
 
-    /** Speak the nav-START opener ("Starting navigation. Head ... on <road>"), but hold it briefly if
+    /** [prepare] the drive's next [lines], most needed first, replacing the ones still waiting
+     *  from the call before, then the phrases to [keep] for the drive ([NeuralSynth.prepareAll]). */
+    fun prepareAll(lines: List<String>, keep: List<String> = emptyList()) {
+        val n = preparer() ?: return
+        lines.forEach(::logPrepare)
+        val lang = n.voiceLanguage ?: targetLang()
+        val spoken = { t: String -> forSpeech(SpokenScript.forVoice(t, lang, latin())) }
+        n.prepareAll(lines.map(spoken), keep.map(spoken))
+    }
+
+    /** The voice that can keep audio ahead of time, or null. Before the first drive nothing is
+     *  initialized yet (init runs at Start) and [neural] is the chosen voice; once a system engine
+     *  is the active one, there is nothing to prepare. */
+    private fun preparer(): NeuralSynth? {
+        val t = targetLang()
+        val n = neural
+        if (muted || n == null || (currentEngine != null && !useNeural) ||
+            !(n.voiceLanguage.let { it == null || it == t } || n.voiceFor(t))
+        ) return null
+        return n
+    }
+
+    /** A line asked for ahead of time, only when a developer asks (VelaSpeak, as [speak]). */
+    private fun logPrepare(text: String) {
+        runCatching { if (android.util.Log.isLoggable("VelaSpeak", android.util.Log.DEBUG)) android.util.Log.d("VelaSpeak", "prepare: $text") }
+    }
+
+    /** Speak the nav-START opener ("Head ... on <road>"), but hold it briefly if
      *  its road name is still in a foreign script we have no real romanization for yet (issue #184). A
      *  drive begins before the nav-zoom tiles load, so speaking immediately reads the ICU skeleton
      *  ("rhwb hrzl"); waiting a beat lets [roadNameLatin] fill so the opener says the real name ("Rehov Herzl").
@@ -429,20 +588,25 @@ class VoiceGuide @Inject constructor(
     fun speakOpener(text: String) {
         val token = ++openerToken
         val deadline = SystemClock.elapsedRealtime() + OPENER_MAX_WAIT_MS
+        val spokenBefore = linesSpoken
         fun attempt() {
             if (token != openerToken) return // a newer start / a stop superseded this opener
-            val covered = roadNameLatin.keys.any { it.isNotEmpty() && text.contains(it) }
-            val ready = covered || !hasForeignRun(text) || SystemClock.elapsedRealtime() >= deadline
+            // Only a name in a script the speaking voice cannot read waits: a Russian voice reads
+            // a Cyrillic street as it is, and waited the whole 2.5 s for a romanization it never uses.
+            val ready = !SpokenScript.waitsForLatin(text, speakingLang(), latin()) || SystemClock.elapsedRealtime() >= deadline
             // Urgent: nothing is playing at a start, and it must not wait for the voice to load at
             // background priority or behind prepare-ahead work (9 s on a cold start, 4a 2026-10-03).
-            if (ready) speak(text, interrupt = true) else focusHandler.postDelayed(::attempt, 200)
+            // A line the drive said while the opener waited is not cut off: the opener follows it.
+            if (ready) speak(text, interrupt = linesSpoken == spokenBefore) else focusHandler.postDelayed(::attempt, 200)
         }
         attempt()
     }
 
-    /** True if [text] has a letter in a script other than Latin (so an English opener never waits). */
-    private fun hasForeignRun(text: String): Boolean = text.any {
-        Character.isLetter(it) && Character.UnicodeScript.of(it.code) != Character.UnicodeScript.LATIN
+    /** The language of the voice that speaks the next line, as [speakNow] picks it. */
+    private fun speakingLang(): String {
+        val t = targetLang()
+        val n = neural
+        return if (useNeural && n != null) n.voiceLanguage ?: t else t
     }
 
     private fun speakNow(text: String, interrupt: Boolean) {
@@ -462,7 +626,7 @@ class VoiceGuide @Inject constructor(
             val fresh = acquireFocus()
             // Romanize any foreign-script name for this (Latin) neural voice so it isn't dropped
             // (issue #184); the on-screen banner keeps the real local-script name.
-            val spoken = forSpeech(SpokenScript.forVoice(text, n.voiceLanguage ?: t, roadNameLatin))
+            val spoken = forSpeech(SpokenScript.forVoice(text, n.voiceLanguage ?: t, latin()))
             afterFocusLead(fresh) { n.speak(spoken, interrupt) { releaseFocus() } }
             return
         }
@@ -481,13 +645,21 @@ class VoiceGuide @Inject constructor(
             return
         }
         if (t != lastSystemLang) {
-            val avail = runCatching { engine.setLanguage(Locale(t)) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
-            if (avail < TextToSpeech.LANG_AVAILABLE) {
-                working = false
-                langUnavailable?.invoke(t) // "download a <language> voice" — don't mangle it through the wrong one
-                return
+            // The voice picked in the engine's own settings, when it speaks [t]: kept as it is
+            // (issue #944). Choosing the best-rated voice for the language instead spoke with a
+            // voice the user had not picked in engines with several per language.
+            val own = ownVoice(engine, t)
+            if (own != null) {
+                runCatching { engine.voice = own }
+            } else {
+                val avail = runCatching { engine.setLanguage(Locale(t)) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+                if (avail < TextToSpeech.LANG_AVAILABLE) {
+                    working = false
+                    langUnavailable?.invoke(t) // "download a <language> voice": never read it with the wrong one
+                    return
+                }
+                selectBestVoice(engine, Locale(t))
             }
-            selectBestVoice(engine, Locale(t))
             engine.setSpeechRate(speechRate)
             engine.setPitch(1.0f)
             lastSystemLang = t
@@ -500,17 +672,23 @@ class VoiceGuide @Inject constructor(
     }
 
     private fun speakViaSystemNow(engine: TextToSpeech, text: String, interrupt: Boolean, t: String) {
+        // A car app that takes Vela's voice gets the system voice's lines too (speakViaCar).
+        if (CarVoice.takesNow() && speakViaCar(engine, text, interrupt, t)) return
         val mode = if (interrupt) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+        val setting = volume
+        val session = boostSessionFor(setting)
         // Same foreign-name romanizing as the neural path (issue #184): the system voice for [t]
         // is Latin-script for the Latin languages, so a foreign road name would otherwise be lost.
         val params = android.os.Bundle().apply {
-            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.coerceAtMost(1.0f))
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, SystemVoiceBoost.engineVolume(setting))
+            // An engine that plays its own audio ignores the session and speaks at full volume.
+            if (session > 0) putInt(TextToSpeech.Engine.KEY_PARAM_SESSION_ID, session)
         }
         // A lead-in of silence before the words (issue #802): an output waking from standby, a
         // Bluetooth head unit above all, dropped the first syllables. Longer on Bluetooth
         // ([SpeechLeadIn]); the neural voice does the same in its player.
         engine.playSilentUtterance(SpeechLeadIn.ms(context), mode, "$LEAD_ID${text.hashCode()}")
-        val result = engine.speak(forSpeech(SpokenScript.forVoice(text, t, roadNameLatin)), TextToSpeech.QUEUE_ADD, params, "vela-${text.hashCode()}")
+        val result = engine.speak(forSpeech(SpokenScript.forVoice(text, t, latin())), TextToSpeech.QUEUE_ADD, params, "vela-${text.hashCode()}")
         if (result == TextToSpeech.ERROR) {
             // The utterance was never enqueued, so NONE of the onDone/onStop/onError callbacks that
             // release focus will ever fire for it — roll back the acquire here or music stays ducked
@@ -518,6 +696,91 @@ class VoiceGuide @Inject constructor(
             releaseFocus()
             working = false
         }
+    }
+
+    // The system voice through a car app that takes Vela's voice (CarVoice, SPEC 10.6): the engine
+    // plays its own audio, which no other app can take, so each line is rendered to a file instead
+    // and the file's audio goes to the car. In order, one at a time, on [carPlayer].
+    private class CarLine(val file: java.io.File, val text: String, val lang: String, val gen: Int)
+    private val carLines = java.util.concurrent.ConcurrentHashMap<String, CarLine>()
+    private val carPlayer = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "vela-car-voice").apply { isDaemon = true } }
+    @Volatile private var carGen = 0
+    private val carSeq = java.util.concurrent.atomic.AtomicInteger()
+
+    /** Renders the line to a file for the car app; false when the engine refused, and the line
+     *  plays on the phone as before. An interrupting line cuts the one playing and drops the rest. */
+    private fun speakViaCar(engine: TextToSpeech, text: String, interrupt: Boolean, t: String): Boolean {
+        if (interrupt) {
+            carGen++
+            engine.stop()
+        }
+        val n = carSeq.incrementAndGet()
+        val id = "$CAR_ID$n"
+        val file = java.io.File(context.cacheDir, "car-voice-$n.wav")
+        carLines[id] = CarLine(file, text, t, carGen)
+        val result = runCatching {
+            engine.synthesizeToFile(forSpeech(SpokenScript.forVoice(text, t, latin())), android.os.Bundle(), file, id)
+        }.getOrDefault(TextToSpeech.ERROR)
+        if (result == TextToSpeech.ERROR) {
+            carLines.remove(id)
+            file.delete()
+            return false
+        }
+        return true
+    }
+
+    private fun carRendered(id: String) {
+        val line = carLines.remove(id) ?: return releaseFocus()
+        carPlayer.execute { playCarLine(line) }
+    }
+
+    private fun carDropped(id: String) {
+        carLines.remove(id)?.file?.delete()
+        releaseFocus()
+    }
+
+    /** One rendered line to the car app, at the guidance volume; on the phone when the car app
+     *  has gone or stops taking it. Focus is released when it has played. */
+    private fun playCarLine(line: CarLine) {
+        try {
+            if (line.gen != carGen) return
+            val (pcm, rate) = runCatching { WavPcm.read(line.file.readBytes()) }.getOrNull() ?: run {
+                android.util.Log.w("VelaSpeak", "car voice: the engine's file could not be read, the line plays on the phone")
+                phoneLine(line)
+                return
+            }
+            var peak = 0f
+            for (v in pcm) peak = maxOf(peak, kotlin.math.abs(v))
+            val gain = minOf(volume.coerceAtMost(SystemVoiceBoost.MAX_SETTING), if (peak > 0f) 0.98f / peak else 1f)
+            for (i in pcm.indices) pcm[i] *= gain
+            val sink = CarVoice.sink() ?: run { phoneLine(line); return }
+            val piece = (rate / 5).coerceAtLeast(1)
+            var off = 0
+            while (off < pcm.size) {
+                if (line.gen != carGen) { sink.abort(); return }
+                val n = minOf(piece, pcm.size - off)
+                if (!sink.write(pcm, off, n, rate)) {
+                    android.util.Log.w("VelaSpeak", "car voice: the car app stopped taking the line")
+                    return
+                }
+                off += n
+            }
+            sink.finish()
+        } finally {
+            line.file.delete()
+            releaseFocus()
+        }
+    }
+
+    /** A rendered line spoken on the phone after all, as a fresh utterance (it takes focus again). */
+    private fun phoneLine(line: CarLine) {
+        val engine = tts ?: return
+        if (line.gen != carGen) return
+        acquireFocus()
+        val r = runCatching {
+            engine.speak(forSpeech(SpokenScript.forVoice(line.text, line.lang, latin())), TextToSpeech.QUEUE_ADD, android.os.Bundle(), "vela-${line.text.hashCode()}")
+        }.getOrDefault(TextToSpeech.ERROR)
+        if (r == TextToSpeech.ERROR) releaseFocus()
     }
 
     /** Lazily create the DEFAULT system TTS engine as the neural-mismatch fallback, without touching
@@ -531,7 +794,7 @@ class VoiceGuide @Inject constructor(
     }
 
     /** Expand road abbreviations so the engine SAYS them instead of spelling them: "St" →
-     *  "Street", "Pkwy" → "Parkway", "N" → "North", "I-80" → "Interstate 80". Google's markup
+     *  "Street", "Pkwy" → "Parkway", "N" → "North", "I 280" → "I two eighty". Google's markup
      *  (and so the on-screen banner) keeps the compact forms; this is for the spoken text only.
      *  Whole-word, so it never mangles a name that merely contains the letters. */
     private fun forSpeech(text: String): String =
@@ -539,6 +802,8 @@ class VoiceGuide @Inject constructor(
 
     fun stop() {
         openerToken++ // cancel any deferred nav-start opener still waiting for its road name
+        lead.stop() // and any line still waiting out its focus lead
+        carGen++ // and a system-voice line on its way to the car app
         tts?.stop()
         neural?.stop()
         // Drop any queued-but-unspoken prompts: once guidance stops (nav end / mute), a backlog is
@@ -548,6 +813,7 @@ class VoiceGuide @Inject constructor(
     }
 
     fun shutdown() {
+        lead.stop()
         tts?.shutdown()
         tts = null
         ready = false
@@ -555,6 +821,10 @@ class VoiceGuide @Inject constructor(
         lastSystemLang = null
         neural?.stop()
         releaseAllFocus()
+        synchronized(boostLock) {
+            releaseBoostLocked()
+            boostUnavailable = false
+        }
     }
 
     private fun requestFocus() {
@@ -600,6 +870,8 @@ class VoiceGuide @Inject constructor(
         const val FOCUS_LEAD_MS = 350L
         const val LEAD_ID = "vela-lead-"
         private fun isLead(utteranceId: String?) = utteranceId?.startsWith(LEAD_ID) == true
+        const val CAR_ID = "vela-car-"
+        private fun isCar(utteranceId: String?) = utteranceId?.startsWith(CAR_ID) == true
     }
 }
 // (Road-abbreviation → spoken-form expansion moved to EnNavStrings.expandForSpeech in core/i18n, so it's

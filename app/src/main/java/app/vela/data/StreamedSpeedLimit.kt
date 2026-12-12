@@ -21,6 +21,12 @@ object StreamedSpeedLimit {
     /** Set once at start (the shared client); null = no lookups. */
     @Volatile var http: OkHttpClient? = null
 
+    /** Reads through [shared], the app's client, counted with the map's own requests. The map's
+     *  view model sets it at start; a car session whose process never opened the map sets it too. */
+    fun useClient(shared: OkHttpClient) {
+        http = shared.newBuilder().addInterceptor(app.vela.diag.NetCount).addInterceptor(app.vela.offline.ReleaseRedirects).build()
+    }
+
     private const val SNAP_M = 20.0
     private const val MISS_RETRY_MS = 60_000L
     private val archives = HashMap<String, PmtilesReader.Archive>()
@@ -84,7 +90,8 @@ object StreamedSpeedLimit {
     }
 
     private fun archive(uri: String): PmtilesReader.Archive? {
-        archives[uri]?.let { return it }
+        // A rebake replaced the file behind a streamed address: open it again (PmtilesReader.HttpRangeReader).
+        archives[uri]?.let { if (!it.replaced) return it; archives.remove(uri); runCatching { it.close() } }
         val target = uri.removePrefix("pmtiles://")
         val a = when {
             target.startsWith("file://") -> File(target.removePrefix("file://")).takeIf { it.exists() }?.let { PmtilesReader.Archive.file(it) }

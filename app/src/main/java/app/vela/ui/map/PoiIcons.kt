@@ -40,6 +40,7 @@ object PoiIcons {
         Triple("culture", 0xea36, "#9334E6"),
         Triple("sport", 0xeb43, "#E37400"),
         Triple("transit", 0xe530, "#1A73E8"),
+        Triple("bike", 0xe52f, "#007B8B"), // bike share and bike rental, the cycleways' teal
         Triple("default", 0xe55f, "#5F6368"),
     )
 
@@ -68,7 +69,22 @@ object PoiIcons {
      *  through this flag; ensureResultIcon's on-demand pins pick it up live too. */
     @Volatile var satellite: Boolean = false
 
-    private fun backing(): Int = Color.parseColor(if (satellite) "#FFFFFF" else "#9AA0A6")
+    private fun backing(onImagery: Boolean = satellite): Int = Color.parseColor(if (onImagery) "#FFFFFF" else "#9AA0A6")
+
+    /**
+     * The `vela-poi-<group>` markers for a map drawn at [densityDpi] that is not the phone's (the
+     * car's): as large as the phone's map draws them, in dp, and drawn at that density, so they
+     * stand beside the labels as on the phone and are not a phone-sized bitmap scaled down. Gray
+     * backed, since that map shows no imagery. Empty when the icon font is missing.
+     */
+    fun mapMarkers(context: Context, densityDpi: Int): Map<String, Bitmap> {
+        val tf = typeface(context) ?: return emptyMap()
+        // The phone's markers are MARKER_W px at the phone's own density (a new bitmap's).
+        val scale = densityDpi.toFloat() / android.util.DisplayMetrics.DENSITY_DEVICE_STABLE
+        return GROUPS.associate { (key, codepoint, color) ->
+            "vela-poi-$key" to marker(tf, codepoint, color, scale, onImagery = false).apply { density = densityDpi }
+        }
+    }
 
     fun addTo(context: Context, style: Style) {
         val tf = typeface(context) ?: return
@@ -77,6 +93,34 @@ object PoiIcons {
                 style.addImage("vela-poi-$key", marker(tf, codepoint, color))
             }
         }
+        // The transit stop badges for a station: a rounded square, so it reads apart from the round
+        // bus badge, with the subway or the railway glyph (both stand on rails). Replaces the
+        // bus-look stand-ins the stop layer adds under these names.
+        style.addImage(STOP_METRO_IMG, stopBadge(tf, 0xe533))
+        style.addImage(STOP_TRAIN_IMG, stopBadge(tf, 0xe534))
+    }
+
+    const val STOP_METRO_IMG = "vela-transit-stop-metro"
+    const val STOP_TRAIN_IMG = "vela-transit-stop-train"
+
+    /** A 40 px station badge: white rim, transit-blue rounded square, a white Material glyph. */
+    private fun stopBadge(tf: Typeface, codepoint: Int): Bitmap {
+        val s = 40
+        val bmp = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        val cx = s / 2f
+        c.drawRoundRect(android.graphics.RectF(1.5f, 1.5f, s - 1.5f, s - 1.5f), 10f, 10f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE })
+        c.drawRoundRect(android.graphics.RectF(3.5f, 3.5f, s - 3.5f, s - 3.5f), 8f, 8f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#1A73E8") })
+        val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = tf
+            color = Color.WHITE
+            textSize = 26f
+            textAlign = Paint.Align.CENTER
+        }
+        val glyph = String(Character.toChars(codepoint))
+        val fm = text.fontMetrics
+        c.drawText(glyph, cx, cx - (fm.ascent + fm.descent) / 2f, text)
+        return bmp
     }
 
     private var cachedTf: Typeface? = null
@@ -93,15 +137,16 @@ object PoiIcons {
     // the bitmap, like Google does for restaurants. Results that lose the collision fight render
     // as a small red dot (their own layer in VelaMapView) that expands into the pin on zoom-in.
     private const val RESULT_RED = "#DB4437"
+    private const val START_GREEN = "#1E8E3E"
     const val RESULT_DOT_IMG = "vela-res-dot"
 
     /** The style-image key for a search result: a rating bubble for rated FOOD places
      *  ("vela-resb-food-45"), a fuel-PRICE bubble for gas stations that carry one
      *  ("vela-resb-fuel-534"), a red category pin for everything else ("vela-res-shop").
      *  Bubble keys only need uniqueness - the drawn label is passed to [ensureResultIcon]. */
-    fun resultIconKey(name: String?, category: String?, rating: Double?, fuelPrice: String? = null): String {
+    fun resultIconKey(name: String?, category: String?, rating: Double?, fuelPrice: String? = null, placeType: String? = null): String {
         val price = fuelShort(fuelPrice)
-        val group = resultGroup(name, category, price)
+        val group = resultGroup(name, category, price, placeType)
         return when {
             group == "fuel" && price != null ->
                 "vela-resb-$group-" + price.filter(Char::isLetterOrDigit).lowercase()
@@ -113,8 +158,8 @@ object PoiIcons {
 
     /** The label a result's bubble should carry, or null for a plain pin: the rating ("4.5") or
      *  the short fuel price ("$5.34" from "$5.34/Regular"). */
-    fun resultBubbleLabel(name: String?, category: String?, rating: Double?, fuelPrice: String?): String? {
-        val group = resultGroup(name, category, fuelShort(fuelPrice))
+    fun resultBubbleLabel(name: String?, category: String?, rating: Double?, fuelPrice: String?, placeType: String? = null): String? {
+        val group = resultGroup(name, category, fuelShort(fuelPrice), placeType)
         return when {
             group == "fuel" -> fuelShort(fuelPrice)
             group == "food" && rating != null -> String.format(java.util.Locale.getDefault(), "%.1f", rating)
@@ -122,11 +167,10 @@ object PoiIcons {
         }
     }
 
-    /** A place with a fuel price is a gas station, whatever language its category is in: the
-     *  category words [groupFor] reads are English, and a UK price is filled from Google's own
-     *  station type (SPEC 5.8). */
-    private fun resultGroup(name: String?, category: String?, price: String?): String =
-        if (price != null) "fuel" else groupFor(name, category)
+    /** A place with a fuel price is a gas station, whatever its category or type says: a UK
+     *  price is filled from Google's own station type (SPEC 5.8). */
+    private fun resultGroup(name: String?, category: String?, price: String?, placeType: String?): String =
+        if (price != null) "fuel" else groupFor(name, category, placeType)
 
     /** "$5.34/Regular" → "$5.34" (the map bubble only has room for the number; the grade shows
      *  on the list row + place sheet). */
@@ -178,10 +222,15 @@ object PoiIcons {
      *  button says so. */
     const val CANDIDATE_PIN = -2
 
+    /** Sentinel [n] for [ensureStopNumberIcon]: the start of a GPX track being ridden (TrackRide),
+     *  the same teardrop and flag glyph as the destination, in green. */
+    const val START_PIN = -3
+
     fun ensureStopNumberIcon(style: Style, n: Int, context: Context? = null): String {
         val key = when (n) {
             DESTINATION_PIN -> "vela-stop-dest"
             CANDIDATE_PIN -> "vela-stop-candidate"
+            START_PIN -> "vela-stop-start"
             else -> "vela-stopnum-$n"
         }
         if (style.getImage(key) != null) return key
@@ -224,7 +273,7 @@ object PoiIcons {
         canvas.drawPath(
             teardrop,
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor(if (n == CANDIDATE_PIN) RESULT_RED else "#14857A")
+                color = Color.parseColor(when (n) { CANDIDATE_PIN -> RESULT_RED; START_PIN -> START_GREEN; else -> "#14857A" })
             },
         )
         val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -236,7 +285,7 @@ object PoiIcons {
         if (n == CANDIDATE_PIN) {
             val fm = text.fontMetrics
             canvas.drawText("+", cx, bodyCy - (fm.ascent + fm.descent) / 2f, text)
-        } else if (n == DESTINATION_PIN) {
+        } else if (n == DESTINATION_PIN || n == START_PIN) {
             // The icon font's flag glyph, same white-on-teal as the numbers.
             val glyph = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 typeface = context?.let { typeface(it) }
@@ -433,6 +482,9 @@ object PoiIcons {
             any("museum", "theater", "theatre", "gallery", "cinema", "movie", "art ", "cultural", "historical", "aquarium", "zoo") -> "culture"
             any("gym", "fitness", "stadium", "sport", "golf", "bowling", "yoga", "arena", "athletic",
                 "climbing", "recreation cent", "rec cent", "ice rink", "skating") -> "sport"
+            // Bike share before TRANSIT: "Bike-share station" and "Bike sharing station" say
+            // "station", which drew them as bus stops.
+            any("bike share", "bike-share", "bike sharing", "bicycle sharing", "bike rental", "bicycle rental") -> "bike"
             // CIVIC before TRANSIT (user 2026-07-15): a fire station's category IS "Fire station",
             // and the transit branch's bare "station" caught it first - fire houses drew as bus
             // stops. Anything here that contains "station" is deliberately non-transit.
@@ -461,11 +513,51 @@ object PoiIcons {
      *  carries the real signal ("…YMCA", "…Community Church", "…Elementary"), so the ambient dot gets the
      *  SAME icon Google and our OSM POIs give it. Category stays authoritative; the name only breaks a
      *  [default] tie. */
-    fun groupFor(name: String?, category: String?): String {
+    fun groupFor(name: String?, category: String?, placeType: String? = null): String {
+        groupForType(placeType)?.let { return it }
         val byCat = groupForCategory(category)
         if (byCat != "default") return byCat
+        BROAD_TYPES[placeType]?.let { return it }
         return groupForName(name)
     }
+
+    fun groupFor(p: app.vela.core.model.Place): String = groupFor(p.name, p.category, p.placeType)
+
+    /** The group for Google's language-independent place type (`Place.placeType`,
+     *  "SearchResult.TYPE_PARKING"), or null when the type is missing, unknown or too broad to
+     *  decide. The category words [groupForCategory] reads are English, and Google answers a phone
+     *  set to another language in that language, so the type decides first. */
+    fun groupForType(placeType: String?): String? {
+        val t = placeType?.removePrefix("SearchResult.TYPE_") ?: return null
+        return TYPE_GROUPS[t] ?: if (t.endsWith("_RESTAURANT")) "food" else null
+    }
+
+    private val TYPE_GROUPS: Map<String, String> = buildMap {
+        fun add(group: String, vararg types: String) = types.forEach { put(it, group) }
+        add("fuel", "GAS_STATION")
+        add("parking", "PARKING")
+        add("food", "RESTAURANT", "FAST_FOOD", "COFFEE", "CAFE", "BAR", "BAKERY", "DESSERT", "TEA", "BEER",
+            "BREWERY", "WINERY", "FOOD_AND_DRINK")
+        add("lodging", "LODGING")
+        add("health", "HOSPITAL", "PHARMACY", "DENTIST", "DOCTOR", "EMERGENCY")
+        add("park", "PARK", "BOTANICAL_GARDEN")
+        add("edu", "SCHOOL", "LIBRARY", "DAYCARE")
+        add("culture", "MUSEUM", "MOVIE_THEATER", "PERFORMING_ARTS", "HISTORICAL")
+        add("sport", "SPORTS_COMPLEX", "FITNESS")
+        add("civic", "CHURCH", "TEMPLE", "BANKING", "CASH_MACHINE", "POST_OFFICE", "GOVERNMENT")
+        add("transit", "BUS_STATION", "TRANSIT_STATION")
+        add("shop", "GROCERY", "SHOPPING_CENTER", "APPAREL", "GIFTS", "MARKET")
+    }
+
+    /** Types that cover several groups ("Beauty salon" and "Medical clinic" are both
+     *  PERSONAL_CARE, and a station's store can be CONVENIENCE_STORE with the category "Gas
+     *  station"): the English category words decide, and this group is the fallback when they do
+     *  not. */
+    private val BROAD_TYPES: Map<String, String> = mapOf(
+        "SearchResult.TYPE_PERSONAL_CARE" to "shop",
+        "SearchResult.TYPE_SHOPPING" to "shop",
+        "SearchResult.TYPE_CONVENIENCE_STORE" to "shop",
+    )
 
     /** Category group inferred from a place NAME alone — only strong, unambiguous signals, used as the
      *  fallback in [groupFor] when the category didn't resolve. Conservative on purpose (a café named
@@ -710,15 +802,24 @@ object PoiIcons {
         return bmp
     }
 
-    private fun marker(tf: Typeface, codepoint: Int, colorHex: String): Bitmap {
+    private const val MARKER_W = 100
+    private const val MARKER_H = 92
+
+    private fun marker(tf: Typeface, codepoint: Int, colorHex: String, scale: Float = 1f, onImagery: Boolean = satellite): Bitmap {
         // Google-style POI: a category-colored dot with a white glyph sitting in front of a
         // muted-gray TEARDROP/pin backing whose point extends below the dot (NO white ring), with a
         // soft drop shadow. The dot is the BITMAP CENTER — so with the layer's default center anchor
         // the dot marks the place and the gray teardrop reads as a pin behind it (no placement shift).
-        val w = 100
-        val h = 92
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        // [scale] draws the same marker on a bitmap that many times the size.
+        val w = MARKER_W
+        val h = MARKER_H
+        val bmp = Bitmap.createBitmap(
+            kotlin.math.ceil(w * scale).toInt().coerceAtLeast(1),
+            kotlin.math.ceil(h * scale).toInt().coerceAtLeast(1),
+            Bitmap.Config.ARGB_8888,
+        )
         val canvas = Canvas(bmp)
+        if (scale != 1f) canvas.scale(scale, scale)
         val cx = w / 2f
         val bodyCy = h / 2f          // gray body + colored dot centered → the dot IS the anchor point
         val bodyR = w * 0.32f        // gray teardrop body radius
@@ -749,7 +850,7 @@ object PoiIcons {
         })
         canvas.restore()
         // Gray teardrop backing.
-        canvas.drawPath(teardrop, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = backing() })
+        canvas.drawPath(teardrop, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = backing(onImagery) })
         // Category-colored dot.
         canvas.drawCircle(cx, bodyCy, dotR, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor(colorHex) })
         // White Material glyph centered on the dot.

@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import app.vela.data.ContactAddresses
+import app.vela.car.appString
 
 /** Destination search on the car. While typing, the provider's AUTOCOMPLETE ([app.vela.core.data.MapDataSource.suggest],
  *  one small request) answers, biased to the last known location; the full
@@ -44,7 +45,12 @@ class SearchCarScreen(
     // address and previews a route under the person's name.
     private var contacts: List<ContactAddresses.Entry> = emptyList()
     private var searching = false
+    // Google refused the search or it failed: [results] are open map data ([CarOpenSearch]).
+    private var openData = false
     private var searchJob: Job? = null
+    /** What is in the box now; blank shows the destinations. */
+    private var typed = ""
+
 
     init {
         // Searched once the screen exists, so the first invalidate reaches the host.
@@ -61,27 +67,48 @@ class SearchCarScreen(
             override fun onSearchTextChanged(searchText: String) = runSearch(searchText, submit = false)
             override fun onSearchSubmitted(searchText: String) = runSearch(searchText, submit = true)
         }
+        // With nothing typed the list is the destinations, as Google's car search opens on its
+        // Recent tab: the keyboard waits for a tap on the box so they can be seen.
+        val landing = if (initialQuery == null) MainCarScreen.destinations(deps) else emptyList()
         val builder = SearchTemplate.Builder(callback)
             .setHeaderAction(Action.BACK)
-            .setShowKeyboardByDefault(initialQuery == null)
+            .setShowKeyboardByDefault(initialQuery == null && landing.isEmpty())
         initialQuery?.let { builder.setInitialSearchText(it) }
         if (searching) {
             builder.setLoading(true)
         } else {
             val list = ItemList.Builder()
-            if (results.isEmpty() && contacts.isEmpty() && queries.isEmpty()) {
-                list.setNoItemsMessage(carContext.getString(app.vela.R.string.car_search_hint))
+            if (results.isEmpty() && contacts.isEmpty() && queries.isEmpty() && typed.isBlank() && landing.isNotEmpty()) {
+                landing.take(LANDING_ROWS - 1).forEach { d ->
+                    list.addItem(
+                        MainCarScreen.destinationRow(carContext, d, browsable = false) {
+                            screenManager.push(RoutePreviewCarScreen(carContext, deps, d.name, d.location, address = d.address))
+                        },
+                    )
+                }
+                list.addItem(
+                    Row.Builder()
+                        .setTitle(carContext.appString(app.vela.R.string.car_more_nearby))
+                        .setOnClickListener { screenManager.push(NearbyCarScreen(carContext, deps)) }
+                        .build(),
+                )
+            } else if (results.isEmpty() && contacts.isEmpty() && queries.isEmpty()) {
+                list.setNoItemsMessage(carContext.appString(if (openData) app.vela.R.string.car_search_down else app.vela.R.string.car_search_hint))
             } else {
+                // The rows are open map data: a note first, one of the six rows.
+                val note = openData && results.isNotEmpty()
+                if (note) list.addItem(Row.Builder().setTitle(carContext.appString(app.vela.R.string.car_open_data)).build())
                 contacts.forEach { e ->
                     list.addItem(
                         Row.Builder()
                             .setTitle(e.name)
-                            .addText(listOfNotNull(carContext.getString(app.vela.R.string.suggestion_contact_badge), e.type, e.address).joinToString(" · "))
+                            .addText(listOfNotNull(carContext.appString(app.vela.R.string.suggestion_contact_badge), e.type, e.address).joinToString(" · "))
                             .setOnClickListener { openContact(e) }
                             .build(),
                     )
                 }
-                results.take(6 - contacts.size).forEach { p ->
+                val room = 6 - contacts.size - (if (note) 1 else 0)
+                results.take(room).forEach { p ->
                     list.addItem(
                         Row.Builder()
                             .setTitle(p.name)
@@ -92,16 +119,16 @@ class SearchCarScreen(
                             // NOT browsable — SearchTemplate rows are plain clickable results (browsable
                             // implies a drill-in sublist and isn't valid here). onClick pushes preview.
                             .setOnClickListener {
-                                screenManager.push(RoutePreviewCarScreen(carContext, deps, p.name, p.location))
+                                screenManager.push(RoutePreviewCarScreen(carContext, deps, p.name, p.location, p))
                             }
                             .build(),
                     )
                 }
-                queries.take((6 - contacts.size - results.size).coerceAtLeast(0)).forEach { q ->
+                queries.take((room - results.size).coerceAtLeast(0)).forEach { q ->
                     list.addItem(
                         Row.Builder()
                             .setTitle(q)
-                            .addText(carContext.getString(app.vela.R.string.car_search))
+                            .addText(carContext.appString(app.vela.R.string.car_search))
                             .setOnClickListener { runSearch(q, submit = true) }
                             .build(),
                     )
@@ -114,8 +141,9 @@ class SearchCarScreen(
 
     private fun runSearch(text: String, submit: Boolean) {
         searchJob?.cancel()
+        typed = text
         if (text.isBlank()) {
-            results = emptyList(); queries = emptyList(); contacts = emptyList(); searching = false; invalidate(); return
+            results = emptyList(); queries = emptyList(); contacts = emptyList(); openData = false; searching = false; invalidate(); return
         }
         // Only a submit shows the spinner: while typing the previous rows stay up and are
         // replaced when the next answer lands, the way the Google app's list behaves.
@@ -128,6 +156,7 @@ class SearchCarScreen(
                 ContactAddresses.matches(text, 2)
             } else emptyList()
             var foundQueries: List<String> = emptyList()
+            var open = false
             var found: List<Place> = try {
                 if (submit) {
                     deps.mapDataSource.search(text, near).places
@@ -140,18 +169,24 @@ class SearchCarScreen(
             } catch (e: CancellationException) {
                 throw e // superseded by a newer keystroke: never publish its rows
             } catch (e: Exception) {
-                emptyList()
+                // Google refused it, the reply failed or there is no signal: answered as the phone
+                // answers it. While typing only the downloaded places archives are read.
+                open = true
+                CarOpenSearch.find(deps, text, near, stream = submit).also {
+                    android.util.Log.i("VelaSearch", "car search: Google ${if (e is app.vela.core.data.google.GoogleRefusedException) "refused" else "failed"}; open map data has ${it.size}")
+                }
             }
-            // No signal, or the online answer came back empty: the downloaded packs, the way the
-            // phone's offline search reads them (a typed address leads, then places). The data
-            // source never reads the packs itself, so without this the car found nothing offline.
-            if (found.isEmpty() && foundQueries.isEmpty()) {
+            // Google answered with nothing: the downloaded packs, the way the phone's offline
+            // search reads them (a typed address leads, then places). The data source never reads
+            // the packs itself.
+            if (!open && found.isEmpty() && foundQueries.isEmpty()) {
                 found = withContext(Dispatchers.IO) { offlineSearch(text, near) }
             }
             ensureActive()
             contacts = foundContacts
             results = found
             queries = foundQueries
+            openData = open
             searching = false
             invalidate()
             fillFuelPrices(found)
@@ -174,10 +209,17 @@ class SearchCarScreen(
         invalidate()
         searchJob = lifecycleScope.launch {
             val near = deps.locationProvider.lastKnown()
-            val hit = runCatching { deps.mapDataSource.search(e.address, near).places.firstOrNull() }.getOrNull()
+            val hit = try {
+                deps.mapDataSource.search(e.address, near).places.firstOrNull()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (x: Exception) {
+                // Google refused it or the reply failed: the open search knows addresses.
+                CarOpenSearch.find(deps, e.address, near, stream = false).firstOrNull()
+            }
             searching = false
             if (hit != null) {
-                screenManager.push(RoutePreviewCarScreen(carContext, deps, e.name, hit.location))
+                screenManager.push(RoutePreviewCarScreen(carContext, deps, e.name, hit.location, hit))
             } else {
                 invalidate()
             }
@@ -187,12 +229,17 @@ class SearchCarScreen(
     private fun offlineSearch(text: String, near: app.vela.core.model.LatLng?): List<Place> {
         val addrs = if (app.vela.core.data.OfflineAddressStore.looksLikeAddress(text))
             runCatching { deps.offlineAddresses.geocode(text, near, limit = 4) }.getOrDefault(emptyList()) else emptyList()
-        val pois = runCatching { deps.offlinePois.search(text, near, limit = 12) }.getOrDefault(emptyList())
+        // Places around the car only, as for a search Google refused (CarOpenSearch.AREA_M).
+        val pois = app.vela.core.data.OfflineRank.within(
+            runCatching { deps.offlinePois.search(text, near, limit = 12) }.getOrDefault(emptyList()), near, CarOpenSearch.AREA_M,
+        )
         return (addrs + pois).distinctBy { it.id }
     }
 
     private companion object {
         /** The autocomplete window around the car: a town, like the phone's default. */
         const val SUGGEST_SPAN_M = 20_000.0
+        /** Rows with nothing typed, the last being nearby places: the six a result list shows. */
+        const val LANDING_ROWS = 6
     }
 }

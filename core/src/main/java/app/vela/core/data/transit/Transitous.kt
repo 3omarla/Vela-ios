@@ -17,18 +17,15 @@ import java.net.URLEncoder
 import app.vela.core.model.TransitItinerary
 import app.vela.core.model.LatLng
 import org.json.JSONObject
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
-import java.util.TimeZone
 
 /**
  * **Transitous** (transitous.org) - the community-run, keyless public-transit API over the world's
  * open GTFS + GTFS-Realtime feeds (MOTIS server). It is to transit what FOSSGIS OSRM is to road
  * routing: canonical agency data, no account, fair-use community hosting.
  *
- * This client covers Vela's DEPARTURE BOARDS (phase 1 of the Transitous adoption): [board] finds the
- * stop(s) at a coordinate via `map/stops` and reads `stoptimes` - which, unlike Google's anonymous
+ * This client covers Vela's DEPARTURE BOARDS (phase 1 of the Transitous adoption): [stopAt] finds the
+ * stop(s) at a coordinate via `map/stops` and [boardFor] reads `stoptimes` - which, unlike Google's anonymous
  * place page, returns EVERY route serving the stop, with realtime flags and the agency's own route
  * colors. Querying a stop's PARENT station id aggregates all its child stops/bays (verified live),
  * so a multi-bay transit center gets one complete merged board for free.
@@ -39,8 +36,13 @@ import java.util.TimeZone
  * the app per the Transitous policy.
  */
 object Transitous {
-    // The community instance. A self-hosted MOTIS is a drop-in swap if Vela ever outgrows fair use.
+    // The community instance. A self-hosted MOTIS is a drop-in swap if Vela ever outgrows fair use:
+    // a bundle's `transitousBaseUrl` replaces this compiled one ([base]).
     const val BASE = "https://api.transitous.org"
+    private fun base(): String = app.vela.core.data.OpenServiceDials.transitousBase()
+    /** `transitousOff` in the remote settings: no request is made and every call answers as a
+     *  failed one (null, or empty where a failure is empty). */
+    private fun off(): Boolean = app.vela.core.data.OpenServiceDials.transitousOff()
     // Single-sourced: Transitous is community infrastructure under fair use, so its contact string
     // must not drift from the app's real version the way the Overpass/Nominatim copies had.
     private val UA: String get() = app.vela.core.VelaConfig.VELA_UA
@@ -57,8 +59,8 @@ object Transitous {
         val lon: Double = 0.0,
         // What stops here ("BUS", "SUBWAY", "TRAM", "REGIONAL_RAIL", ...), as the service names them.
         val modes: List<String> = emptyList(),
-        // Same-named directional siblings folded into this icon (never on the wire - filled by
-        // mergeDirectionalPairs). Their boards merge into this stop's board.
+        // The other stops and stations folded into this icon, each by its parent station's id or
+        // its own (never on the wire - filled by stopIcons). Their boards merge into this one.
         val siblingIds: List<String> = emptyList(),
     )
 
@@ -72,7 +74,10 @@ object Transitous {
         val realTime: Boolean = false,
         val headsign: String? = null,
         val routeShortName: String? = null,
+        val routeLongName: String? = null,
         val routeColor: String? = null,
+        val routeTextColor: String? = null,
+        val agencyName: String? = null,   // picks a line's color when the feed has none (LineColors)
         val tripId: String? = null,       // keys the /trip stop-sequence fetch
         val cancelled: Boolean = false,   // this stop's call is canceled (MOTIS spells the wire field with two Ls - do not Americanize these four)
         val tripCancelled: Boolean = false, // the whole run is canceled
@@ -84,6 +89,10 @@ object Transitous {
         val scheduledDeparture: String? = null,
         val tz: String? = null,
         val cancelled: Boolean = false,
+        // The stop this call is at and its parent station: a reply for one stop also carries the
+        // stops the service links to it, which a bus stop's board leaves out ([ownTimes]).
+        val stopId: String? = null,
+        val parentId: String? = null,
     )
 
     // --- API --------------------------------------------------------------------------------------
@@ -91,7 +100,7 @@ object Transitous {
     /** All transit stops inside the bbox. Null on FAILURE (network/decode) vs empty on a clean
      *  "no stops here" - callers area-cache success only, like the traffic-controls layer. */
     fun stopsInBox(http: OkHttpClient, south: Double, west: Double, north: Double, east: Double): List<MapStop>? {
-        val body = get(http, "$BASE/api/v1/map/stops?min=$south,$west&max=$north,$east") ?: return null
+        val body = get(http, "${base()}/api/v1/map/stops?min=$south,$west&max=$north,$east") ?: return null
         return runCatching { json.decodeFromString<List<MapStop>>(body) }.getOrNull()
     }
 
@@ -134,8 +143,8 @@ object Transitous {
      * the map keeps its plain rail highlight.
      */
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
-    fun linesInBox(http: OkHttpClient, south: Double, west: Double, north: Double, east: Double, zoom: Int): List<MapLine>? = runCatching {
-        http.newCall(Request.Builder().url("$BASE/api/experimental/map/routes?min=$south,$west&max=$north,$east&zoom=$zoom").header("User-Agent", UA).build()).execute().use { resp ->
+    fun linesInBox(http: OkHttpClient, south: Double, west: Double, north: Double, east: Double, zoom: Int): List<MapLine>? = if (off()) null else runCatching {
+        http.newCall(Request.Builder().url("${base()}/api/experimental/map/routes?min=$south,$west&max=$north,$east&zoom=$zoom").header("User-Agent", UA).build()).execute().use { resp ->
             if (!resp.isSuccessful) return null
             val body = resp.body ?: return null
             // Read as a stream: a city's answer is tens of megabytes of text once unpacked.
@@ -235,6 +244,234 @@ object Transitous {
         return pts.filterIndexed { idx, _ -> keep[idx] }
     }
 
+    // --- bike share ----------------------------------------------------------------------------
+
+    /** A docked bike-share station as the service last reported it (GBFS through MOTIS).
+     *  [key] is `<providerId>/<station id>`, unique across systems. [docks] is the number of free
+     *  docks, null when the feed gives none. A station that is not [renting] has no bike to take,
+     *  whatever [bikes] says; one that is not [returning] takes none back. */
+    data class BikeStation(
+        val key: String,
+        val name: String,
+        val lat: Double,
+        val lon: Double,
+        val address: String?,
+        val bikes: Int,
+        val docks: Int?,
+        val renting: Boolean,
+        val returning: Boolean,
+    )
+
+    // `stations` has no default: a reply without it (an error, a changed shape) fails to decode
+    // and reads as a failure, never as "no stations here".
+    @Serializable private data class RentalsReply(val stations: List<RentalStationDto>)
+    @Serializable private data class RentalStationDto(
+        val id: String = "",
+        val providerId: String = "",
+        val providerGroupId: String = "",
+        val name: String = "",
+        val lat: Double = 0.0,
+        val lon: Double = 0.0,
+        val address: String? = null,
+        val isRenting: Boolean = true,
+        val isReturning: Boolean = true,
+        val numVehiclesAvailable: Int = 0,
+        val formFactors: List<String> = emptyList(),
+        val vehicleDocksAvailable: Map<String, Int> = emptyMap(),
+        val numDocksAvailable: Int? = null,
+    )
+    @Serializable private data class ProvidersReply(val providers: List<RentalProviderDto>)
+    @Serializable private data class RentalProviderDto(val id: String = "", val vehicleTypes: List<VehicleTypeDto> = emptyList())
+    @Serializable private data class VehicleTypeDto(val formFactor: String = "", val returnConstraint: String = "")
+
+    /** The form factors a station must offer to count as bike share. */
+    private val BIKE_FORM_FACTORS = setOf("BICYCLE", "CARGO_BICYCLE")
+    /** More bikes than any station holds: a whole service area published as one point. */
+    private const val MAX_BIKES_AT_STATION = 300
+    /** An operator whose stations sit closer than this to one another, most of them, publishes
+     *  parking spots for free-floating bikes, not stations (SPEC 8, Bike-share stations). */
+    const val SPOT_SPACING_M = 80.0
+    /** Fewer of an operator's stations in a reply than this cannot tell spots from stations. */
+    const val SPACING_MIN_STATIONS = 10
+
+    /** Provider ids or group names never drawn as stations, from the remote settings
+     *  (`bikeShareSkip`, SPEC 11). Empty unless a free-floating operator gets past the rules. */
+    @Volatile var bikeShareSkip: Set<String> = emptySet()
+
+    /** What this session has learned about each operator, by provider id: true when its feed says
+     *  its bikes may be left anywhere (every bike type's return rule is `NONE`). */
+    private val leftAnywhere = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    /** Operators judged by their spacing, by provider id: true for parking spots. Kept for the
+     *  session, so a view too small to judge in keeps the verdict of a wider one. */
+    private val spotsBySpacing = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    /** The provider group each operator seen in a station reply belongs to. */
+    private val groupOf = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** Groups whose stations have been asked for this session ([bikeShareGroupsInBox]). */
+    private val groupsSeen: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /** Forget what was learned about operators (tests). */
+    fun clearBikeShareOperators() { leftAnywhere.clear(); spotsBySpacing.clear(); groupOf.clear(); groupsSeen.clear() }
+
+    /** Whether a provider group publishes parking spots, from what this session has learned about
+     *  its operators ([bikeStationsOf]). A group never seen in a station reply is not. */
+    internal fun isSpotsGroup(group: String): Boolean = groupOf.any { (provider, g) ->
+        g == group && (leftAnywhere[provider] == true || spotsBySpacing[provider] == true)
+    }
+
+    /**
+     * The bike-share stations in a box: the service's `rentals`, stations only. Car-share and
+     * scooter stations come in the same reply and are dropped here, and so are free-floating
+     * operators' parking spots ([bikeStationsOf]). An operator not seen before this session is
+     * looked up once for its return rule. Null on any failure, an empty list where the service
+     * has no station.
+     */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    fun bikeStationsInBox(
+        http: OkHttpClient, south: Double, west: Double, north: Double, east: Double,
+        /** Only these provider groups' stations, when given: central Paris with `Paris` alone is
+         *  176 stations in 9.2 KB, against 4,251 in 241 KB with every operator's (2026-11-04). */
+        groups: Collection<String>? = null,
+    ): List<BikeStation>? = if (off()) null else runCatching {
+        val box = "min=${coord(south)},${coord(west)}&max=${coord(north)},${coord(east)}"
+        val only = groups?.takeIf { it.isNotEmpty() }
+            ?.joinToString(",", prefix = "&providerGroups=") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
+            .orEmpty()
+        val url = withLanguage("${base()}/api/v1/rentals?$box$only&withProviders=false&withVehicles=false&withZones=false")
+        val reply = http.newCall(Request.Builder().url(url).header("User-Agent", UA).build()).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val body = resp.body ?: return null
+            json.decodeFromStream(RentalsReply.serializer(), body.byteStream())
+        }
+        val unknown = reply.stations.filter { s -> s.formFactors.any { it in BIKE_FORM_FACTORS } }
+            .map { it.providerId }.filter { it.isNotBlank() && !leftAnywhere.containsKey(it) }.distinct()
+        if (unknown.isNotEmpty()) learnReturnRules(http, box, unknown)
+        bikeStationsOf(reply)
+    }.getOrNull()
+
+    /** One small `rentals` lookup for [providers]' vehicle types, no stations: an operator whose
+     *  every bike type returns `NONE` lets its bikes be left anywhere. A failure learns nothing and
+     *  the next reply asks again. Car-share operators are never asked: in Oslo their model lists
+     *  made the providers part of a reply 900 KB. */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    private fun learnReturnRules(http: OkHttpClient, box: String, providers: List<String>) = runCatching {
+        val ids = providers.joinToString(",") { URLEncoder.encode(it, "UTF-8") }
+        val url = "${base()}/api/v1/rentals?$box&providers=$ids&withStations=false&withProviders=true&withVehicles=false&withZones=false"
+        http.newCall(Request.Builder().url(url).header("User-Agent", UA).build()).execute().use { resp ->
+            if (!resp.isSuccessful) return@runCatching
+            val body = resp.body ?: return@runCatching
+            for (p in json.decodeFromStream(ProvidersReply.serializer(), body.byteStream()).providers) {
+                val bikes = p.vehicleTypes.filter { it.formFactor in BIKE_FORM_FACTORS }
+                if (p.id.isNotBlank()) leftAnywhere[p.id] = bikes.isNotEmpty() && bikes.all { it.returnConstraint == "NONE" }
+            }
+        }
+    }
+
+    /** Public for the parser test. Null when the reply does not parse. Uses what this session has
+     *  learned about the operators and asks nothing. */
+    fun parseBikeStations(text: String): List<BikeStation>? =
+        runCatching { bikeStationsOf(json.decodeFromString(RentalsReply.serializer(), text)) }.getOrNull()
+
+    /** For the parser test: what a providers lookup would have taught. */
+    internal fun learnLeftAnywhere(providerId: String, anywhere: Boolean) { leftAnywhere[providerId] = anywhere }
+
+    /**
+     * The docked or station-based bike stations in [reply]. An operator's "stations" are left out
+     * when they are parking spots for free-floating bikes: its feed says the bikes may be left
+     * anywhere, or more than half of them have another of its stations within [SPOT_SPACING_M]
+     * (judged from [SPACING_MIN_STATIONS] stations and kept for the session). In the centers of
+     * ten cities on 2026-12-02 the free-floating operators had 64 to 98% of their spots that close
+     * and the station systems 0 to 40%. A point with more than [MAX_BIKES_AT_STATION] bikes is a
+     * whole service area.
+     */
+    private fun bikeStationsOf(reply: RentalsReply): List<BikeStation> {
+        val bikes = reply.stations.filter { s ->
+            s.id.isNotBlank() && (s.lat != 0.0 || s.lon != 0.0) && s.formFactors.any { it in BIKE_FORM_FACTORS }
+        }
+        val skip = bikeShareSkip.map { it.lowercase(Locale.ROOT) }.toSet()
+        for (s in bikes) if (s.providerId.isNotBlank() && s.providerGroupId.isNotBlank()) groupOf[s.providerId] = s.providerGroupId
+        for ((provider, own) in bikes.groupBy { it.providerId }) {
+            if (own.size >= SPACING_MIN_STATIONS) spotsBySpacing[provider] = mostlyWithin(own, SPOT_SPACING_M)
+        }
+        return bikes
+            .filter { s ->
+                leftAnywhere[s.providerId] != true && spotsBySpacing[s.providerId] != true &&
+                    s.numVehiclesAvailable <= MAX_BIKES_AT_STATION &&
+                    s.providerId.lowercase(Locale.ROOT) !in skip && s.providerGroupId.trim().lowercase(Locale.ROOT) !in skip
+            }
+            .map { s ->
+                BikeStation(
+                    key = "${s.providerId}/${s.id}",
+                    name = s.name.trim(),
+                    lat = s.lat,
+                    lon = s.lon,
+                    address = s.address?.trim()?.takeIf { it.isNotEmpty() },
+                    bikes = s.numVehiclesAvailable.coerceAtLeast(0),
+                    // A feed that gives one free-dock count for several vehicle types has it repeated
+                    // under each type: the largest value is the station's count, the sum would be
+                    // several times too many.
+                    docks = (s.numDocksAvailable ?: s.vehicleDocksAvailable.values.maxOrNull())?.coerceAtLeast(0),
+                    renting = s.isRenting,
+                    returning = s.isReturning,
+                )
+            }
+            .distinctBy { it.key }
+    }
+
+    /** Whether more than half of [stations] have another of them within [meters]. A grid of
+     *  [meters] cells, so a reply of thousands of spots costs one pass. */
+    private fun mostlyWithin(stations: List<RentalStationDto>, meters: Double): Boolean {
+        val mPerLng = 111_320.0 * kotlin.math.cos(Math.toRadians(stations[0].lat))
+        val xs = DoubleArray(stations.size) { stations[it].lon * mPerLng }
+        val ys = DoubleArray(stations.size) { stations[it].lat * 111_320.0 }
+        fun cell(v: Double) = kotlin.math.floor(v / meters).toLong()
+        val grid = HashMap<Long, MutableList<Int>>()
+        fun key(cx: Long, cy: Long) = (cx shl 32) xor (cy and 0xffffffffL)
+        for (i in stations.indices) grid.getOrPut(key(cell(xs[i]), cell(ys[i]))) { ArrayList() } += i
+        val r2 = meters * meters
+        var near = 0
+        for (i in stations.indices) {
+            val cx = cell(xs[i])
+            val cy = cell(ys[i])
+            var found = false
+            for (dx in -1L..1L) {
+                for (dy in -1L..1L) {
+                    for (j in grid[key(cx + dx, cy + dy)] ?: continue) {
+                        if (j == i) continue
+                        val ex = xs[i] - xs[j]
+                        val ey = ys[i] - ys[j]
+                        if (ex * ex + ey * ey <= r2) { found = true; break }
+                    }
+                    if (found) break
+                }
+                if (found) break
+            }
+            if (found) near++
+        }
+        return near * 2 > stations.size
+    }
+
+    /** A coordinate for a query string: plain decimals, never `1.0E-5` near the zero meridian. */
+    private fun coord(v: Double): String = String.format(Locale.ROOT, "%.6f", v)
+
+    /**
+     * The station a bike-share leg's end stands for, among [stations] from `rentals`. The plan's
+     * end has a name and a position and no station id: the same provider's station of the same
+     * name, else that provider's nearest within [STATION_MATCH_M]. Null when there is none.
+     */
+    fun stationFor(stations: List<BikeStation>, providerId: String, name: String, at: LatLng?): BikeStation? {
+        val own = stations.filter { it.key.startsWith("$providerId/") }
+        val wanted = name.trim()
+        own.firstOrNull { it.name.equals(wanted, ignoreCase = true) }?.let { return it }
+        if (at == null) return null
+        return own.map { it to distM(at.lat, at.lng, it.lat, it.lon) }
+            .filter { it.second <= STATION_MATCH_M }
+            .minByOrNull { it.second }?.first
+    }
+
+    /** A plan's station and a `rentals` station this close, of the same provider, are one. */
+    private const val STATION_MATCH_M = 30.0
+
     /** Transit stops within roughly [radiusM] of the point, nearest first. Empty on any failure. */
     fun stopsNear(http: OkHttpClient, lat: Double, lng: Double, radiusM: Double = 200.0): List<MapStop> {
         val dLat = radiusM / 111_320.0
@@ -243,12 +480,93 @@ object Transitous {
             .sortedBy { distM(lat, lng, it.lat, it.lon) }
     }
 
-    /** The board for a KNOWN stop (a tapped map icon) - no proximity lookup needed. Queries the
-     *  parent station when the stop has one, so a hub icon shows the whole merged board. */
+    /** The board for a KNOWN stop or station: a tapped map icon, or the icon [stopAt] picked. It
+     *  asks for every id the icon stands for ([boardIds]) in parallel. A station's board is all the
+     *  service answers for them, the stops it links to them included. A stop with no metro or train
+     *  mode shows its own departures only ([ownTimes]). */
     fun boardFor(http: OkHttpClient, stop: MapStop, timeEpochSec: Long? = null): StopDepartures? {
-        val ids = (listOf(stop.parentId ?: stop.stopId) + stop.siblingIds).distinct()
-        val times = timesFor(http, ids, timeEpochSec).ifEmpty { return null }
+        val ids = boardIds(stop)
+        val all = timesFor(http, ids, timeEpochSec)
+        val times = (if (isStation(stop)) all else ownTimes(all, ids)).ifEmpty { return null }
         return buildBoard(times, stationName = stop.name)
+    }
+
+    /**
+     * [times] with each run that two feeds list kept once (dial `departureTwins`, on by default). A
+     * station whose icon holds several feeds' stops gets each train from each feed that carries it:
+     * Prague's main station listed "S9 (Os 9129)" and "S9", both 12:01 to Říčany, Vienna's "EC 203"
+     * and "IC 203 Danubius". Two calls are one run when they come from different feeds ([feedOf] of
+     * the stop or trip id), leave in the same scheduled minute, and their lines match ([sameLine]:
+     * one line's words inside the other's, or one train number of three digits or more) and, unless
+     * they share such a train number, their destinations share a word ([sameDestination]). The copy
+     * with a live time is kept, then the shorter line name.
+     */
+    internal fun withoutTwins(times: List<StopTime>): List<StopTime> {
+        if (times.size < 2) return times
+        val minute = times.map { t -> (t.place.scheduledDeparture ?: t.place.departure)?.let { parseIso(it) }?.div(60) }
+        val feed = times.map { t -> (t.place.stopId ?: t.tripId)?.let { feedOf(it) } }
+        val drop = BooleanArray(times.size)
+        val byMinute = times.indices.filter { minute[it] != null }.groupBy { minute[it]!! }
+        for (same in byMinute.values) {
+            if (same.size < 2) continue
+            for (a in same.indices) for (b in a + 1 until same.size) {
+                val i = same[a]; val j = same[b]
+                if (drop[i] || drop[j]) continue
+                if (feed[i] == null || feed[j] == null || feed[i] == feed[j]) continue
+                val ti = times[i]; val tj = times[j]
+                val number = trainNumbers(ti.routeShortName).any { it in trainNumbers(tj.routeShortName) }
+                if (!sameLine(ti.routeShortName, tj.routeShortName)) continue
+                if (!number && !sameDestination(ti.headsign, tj.headsign)) continue
+                drop[if (keepFirst(ti, tj)) j else i] = true
+            }
+        }
+        return times.filterIndexed { k, _ -> !drop[k] }
+    }
+
+    /** Which of two copies of one run a board keeps: the live one, then the shorter line name. */
+    private fun keepFirst(a: StopTime, b: StopTime): Boolean = when {
+        a.realTime != b.realTime -> a.realTime
+        else -> (a.routeShortName?.length ?: 99) <= (b.routeShortName?.length ?: 99)
+    }
+
+    /** Two feeds' names for one line: the same words, one's words in a row inside the other's ("S9"
+     *  in "S9 (Os 9129)", "EC 143" in "Ex1 (EC 143)"), or one train number ("EC 203", "IC 203
+     *  Danubius"). Two missing names match. */
+    internal fun sameLine(a: String?, b: String?): Boolean {
+        val wa = lineWords(a); val wb = lineWords(b)
+        if (wa.isEmpty() || wb.isEmpty()) return wa.isEmpty() && wb.isEmpty()
+        if (wa == wb) return true
+        val (short, long) = if (wa.size <= wb.size) wa to wb else wb to wa
+        if ((0..long.size - short.size).any { long.subList(it, it + short.size) == short }) return true
+        return trainNumbers(a).any { it in trainNumbers(b) }
+    }
+
+    /** Two feeds' destinations for one run share a word of three letters or more that is not a
+     *  generic one ("Brno hlavní nádraží" and "Brno hl.n."), or one has none. */
+    internal fun sameDestination(a: String?, b: String?): Boolean {
+        val wa = looseWords(a.orEmpty()).filter { it.length >= 3 && telling(it) }
+        val wb = looseWords(b.orEmpty()).filter { it.length >= 3 && telling(it) }
+        return wa.isEmpty() || wb.isEmpty() || wa.any { it in wb }
+    }
+
+    private fun lineWords(name: String?): List<String> = name.orEmpty().lowercase().split(WORD_SPLIT).filter { it.isNotEmpty() }
+
+    /** The numbers of three digits or more in a line's name: a train's number. */
+    private fun trainNumbers(name: String?): Set<String> =
+        lineWords(name).filter { w -> w.length >= 3 && w.all { it in '0'..'9' } }.toSet()
+
+    /** The ids a stop's board asks for: its parent station's id or its own, then its siblings', at
+     *  most [BOARD_MAX_IDS]. */
+    fun boardIds(stop: MapStop): List<String> =
+        (listOf(stop.parentId ?: stop.stopId) + stop.siblingIds).distinct().take(BOARD_MAX_IDS)
+
+    /** The calls in [times] at the stops [ids] name, by stop or by parent station. The service links
+     *  stops it takes for one place, and a reply for one carries the others' departures: London's
+     *  bus stops "Highbury & Islington Station" answer with the Victoria line. A call with no stop id
+     *  is kept. */
+    internal fun ownTimes(times: List<StopTime>, ids: Collection<String>): List<StopTime> {
+        val own = ids.toSet()
+        return times.filter { t -> t.place.stopId == null || t.place.stopId in own || t.place.parentId?.let { it in own } == true }
     }
 
     private val pool = java.util.concurrent.Executors.newCachedThreadPool { r -> Thread(r, "transitous").apply { isDaemon = true } }
@@ -262,84 +580,439 @@ object Transitous {
     /** The next [n] departures at [stopId] (a parent-station id aggregates all its child stops),
      *  from now or from [timeEpochSec]. */
     fun stopTimes(http: OkHttpClient, stopId: String, n: Int = 50, timeEpochSec: Long? = null): List<StopTime> {
-        val url = "$BASE/api/v1/stoptimes?stopId=${URLEncoder.encode(stopId, "UTF-8")}&n=$n" +
+        val url = "${base()}/api/v1/stoptimes?stopId=${URLEncoder.encode(stopId, "UTF-8")}&n=$n" +
             (timeEpochSec?.let { "&time=" + java.time.Instant.ofEpochSecond(it) } ?: "")
         val body = get(http, url) ?: return emptyList()
         return runCatching { json.decodeFromString<StopTimesResp>(body).stopTimes }.getOrDefault(emptyList())
     }
 
     /**
-     * The full departure board for the stop at ([lat], [lng]): nearest stop GROUP within ~200 m
-     * (grouped by parent station so a hub's bays merge into one board), grouped by (route, headsign)
-     * into the same [StopDepartures] model the Google-blob parser feeds - the whole board UI (pills,
-     * countdowns, day markers) renders it unchanged. Null when Transitous has nothing here (no
-     * coverage, no stop, network failure) - the caller falls back to the Google path.
+     * The stop or station a place at ([lat], [lng]) stands for, as the map draws it: the stops
+     * within ~200 m grouped by [stopIcons], and the group of the nearest station stop when
+     * [station] (a basemap station, a listing that is not a bus stop), else of the nearest other
+     * stop. With none of that kind, the nearest stop's group. Its board is [boardFor], and the open
+     * sheet's refresh asks the same icon again. Null when Transitous has no stop here or failed.
      */
-    fun board(http: OkHttpClient, lat: Double, lng: Double, timeEpochSec: Long? = null): StopDepartures? {
-        val stops = stopsNear(http, lat, lng)
-        if (stops.isEmpty()) return null
-        // Prefer the nearest stop's PARENT station (aggregates every bay), and fold in any
-        // same-named sibling nearby - the two curbs of a directional pair - so one board carries
-        // both directions, told apart by their headsigns (Google's treatment).
-        val nearest = stops.first()
-        val key = stopKey(nearest.name)
-        val ids = stops
-            .filter { (stopKey(it.name) == key && distM(nearest.lat, nearest.lon, it.lat, it.lon) < PAIR_MERGE_M) ||
-                distM(nearest.lat, nearest.lon, it.lat, it.lon) < COLOCATED_M }
-            .map { it.parentId ?: it.stopId }
-            .distinct()
-        val times = timesFor(http, ids, timeEpochSec).ifEmpty { return null }
-        return buildBoard(times, stationName = nearest.name)
+    fun stopAt(http: OkHttpClient, lat: Double, lng: Double, station: Boolean): MapStop? =
+        pickStop(stopsNear(http, lat, lng), lat, lng, station)
+
+    /** Pure half of [stopAt]. */
+    internal fun pickStop(stops: List<MapStop>, lat: Double, lng: Double, station: Boolean): MapStop? {
+        val groups = grouped(stops)
+        val near = groups.flatMap { it.first }.sortedBy { distM(lat, lng, it.lat, it.lon) }
+        val target = near.firstOrNull { isStation(it) == station } ?: near.firstOrNull() ?: return null
+        val (group, complex) = groups.first { g -> g.first.any { it === target } }
+        return iconOf(group, complex)
     }
 
-    /** Fold same-named stops within [radiusM] into ONE map icon at the cluster midpoint, carrying
-     *  the rest as [MapStop.siblingIds] - the two curbs of a directional pair become one stop like
-     *  Google's POI, and the merged board's headsigns tell the directions apart. Distinct names
-     *  (a "NB Station"/"SB Station" pair) and far-apart same names both stay separate. */
-    fun mergeDirectionalPairs(stops: List<MapStop>, radiusM: Double = PAIR_MERGE_M): List<MapStop> =
-        mergeColocated(stops).groupBy { stopKey(it.name) }.flatMap { (_, group) ->
-            if (group.size < 2) return@flatMap group
-            val clusters = mutableListOf<MutableList<MapStop>>()
-            for (st in group) {
-                val home = clusters.firstOrNull { cl ->
-                    cl.any { distM(it.lat, it.lon, st.lat, st.lon) < radiusM }
-                }
-                if (home != null) home.add(st) else clusters.add(mutableListOf(st))
-            }
-            clusters.map { cl ->
-                if (cl.size == 1) cl.first()
-                else cl.first().copy(
-                    name = displayName(cl.map { it.name }),
-                    lat = cl.sumOf { it.lat } / cl.size,
-                    lon = cl.sumOf { it.lon } / cl.size,
-                    siblingIds = (cl.drop(1).map { it.stopId } + cl.flatMap { it.siblingIds }).distinct(),
-                )
-            }
-        }.map { if (it.name == it.name.uppercase() && it.name.any(Char::isLetter)) it.copy(name = displayName(listOf(it.name))) else it }
+    /** A metro, subway or train stop: the kind of station a same-name bus stop stays apart from. */
+    internal fun railStation(stop: MapStop): Boolean = stop.modes.any { it == "SUBWAY" || it == "METRO" || kindOf(it) == Kind.TRAIN }
+
+    /** Whether a metro or a train calls at [stop]. */
+    fun isStation(stop: MapStop): Boolean = stop.modes.any { kindOf(it).let { k -> k == Kind.METRO || k == Kind.TRAIN } }
 
     /**
-     * ONE PHYSICAL STOP, SEVERAL FEEDS (2026-09-22, user: "bus icons right next to each other on the
-     * same side of the same block" in Midtown). MTA publishes a GTFS feed per borough plus MTA Bus
-     * Company, and a Manhattan corner served by an express route appears in two or three of them at
-     * the SAME coordinate; NY Waterway lists it again under "E 42nd St & Madison Ave", and Times
-     * Square is four subway stations on one point. Stops within [COLOCATED_M] fold whatever their
-     * names (132 stops around Bryant Park, 107 pairs within 30 m). The radius stays tiny on purpose:
-     * a BRT's NB and SB platforms ~11 m apart are separate stops with separate names.
+     * One map icon per stop or station, from the stops of a `map/stops` reply (SPEC 8, Stops and
+     * boards). Two stops are in one group when any of these holds, and groups chain:
+     * - they are children of one parent station;
+     * - they are within [COLOCATED_M], whatever their names: one corner in several feeds;
+     * - their [stopKey] is the same, both or neither are metro or rail stops, and they are within
+     *   [radiusM]: the two curbs of a directional pair, which US feeds name alike with no direction
+     *   field, or a tram stop and the bus stop beside it;
+     * - both are stations ([isStation]) with the same [stationKey] within [STATION_MERGE_M]: one
+     *   station in several feeds that share no ids (London's national rail and Underground);
+     * - both are stations of different feeds within [CODE_MERGE_M] that carry one station code
+     *   ([stationCodes]: a UIC number, a DHID). Codes are read before any name test;
+     * - [nameMatch] (dial `stationNameMatch`): both are stations of different feeds within
+     *   [STATION_MERGE_M] whose names nest ([namesNest]), and no feed has a station stop in both
+     *   groups. Pairs are taken nearest first, so each group takes its nearest such station in each
+     *   other feed and a loose match never puts two stations of one feed in one icon. A name that
+     *   joins two places ([cornerName]: "Flinders Street Station/Swanston St #13", a tram stop at the
+     *   station's corner) takes no such link;
+     * - [nameMatch]: a group of intercity stops only ([intercityOnly]) whose names share no word
+     *   with any station of another feed within [ACROSS_FEEDS_M] (Amtrak's "Boston", VIA's
+     *   "Toronto", SNCF's "Munich") joins the station of another feed nearest to it there, unless
+     *   that one has a corner name or is such a group itself.
+     * A bus stop never takes the station links, so a bus stop named for a station keeps its own
+     * icon. A stop with no modes has nothing calling at it (an entrance or a generic node, should
+     * the service list one): it is left out and links nothing, unless no stop in the list has modes.
+     *
+     * With [osm] (dial `osmStations` and a station table loaded, [OsmStations.around]), each station
+     * stop first joins its OSM station ([OsmStations.assign]): the stops of one OSM station complex
+     * are one icon, and no link above puts two complexes in one icon but one feed's own: a parent
+     * station, or the equal station key within one feed (the MTA lists Times Sq-42 St's line groups
+     * as four parents of one name, Berlin's feed U Stadtmitte's two lines under one parent, and OSM
+     * maps each as several stations). A stop no station takes links by the rules above. The
+     * icon takes the name and point of the complex most of its stops joined. A tram stop
+     * ([OsmStations.tramStop]) that joined no station complex, a tram stop row's or none, and a
+     * group that holds a station complex are linked only by a parent or by standing within
+     * [COLOCATED_M]: Berlin's tram stop at Alexanderplatz keeps its own icon, and the trams VBB
+     * lists under Berlin Hauptbahnhof's parent stay in the station's.
      */
-    fun mergeColocated(stops: List<MapStop>): List<MapStop> {
-        val clusters = mutableListOf<MutableList<MapStop>>()
-        for (st in stops) {
-            val home = clusters.firstOrNull { cl -> cl.any { distM(it.lat, it.lon, st.lat, st.lon) < COLOCATED_M } }
-            if (home != null) home.add(st) else clusters.add(mutableListOf(st))
+    fun stopIcons(
+        stops: List<MapStop>,
+        radiusM: Double = PAIR_MERGE_M,
+        nameMatch: Boolean = app.vela.core.data.OpenServiceDials.stationNameMatch(),
+        osm: OsmStations.View? = OsmStations.around(stops),
+    ): List<MapStop> = grouped(stops, radiusM, nameMatch, osm).map { (g, complex) -> iconOf(g, complex) }
+
+    /** The groups behind [stopIcons], each in input order. */
+    internal fun groupStops(
+        stops: List<MapStop>,
+        radiusM: Double = PAIR_MERGE_M,
+        nameMatch: Boolean = app.vela.core.data.OpenServiceDials.stationNameMatch(),
+        osm: OsmStations.View? = OsmStations.around(stops),
+    ): List<List<MapStop>> = grouped(stops, radiusM, nameMatch, osm).map { it.first }
+
+    /** The groups behind [stopIcons] with the OSM station complex each stands for, if any. */
+    internal fun grouped(
+        stops: List<MapStop>,
+        radiusM: Double = PAIR_MERGE_M,
+        nameMatch: Boolean = app.vela.core.data.OpenServiceDials.stationNameMatch(),
+        osm: OsmStations.View? = OsmStations.around(stops),
+    ): List<Pair<List<MapStop>, OsmStations.Complex?>> {
+        val use = if (stops.any { it.modes.isNotEmpty() }) stops.filter { it.modes.isNotEmpty() } else stops
+        val n = use.size
+        if (n == 0) return emptyList()
+        val assigned = osm?.let { OsmStations.assign(use, it) }
+        val up = IntArray(n) { it }
+        // The OSM complexes each group holds, by its root. Only one feed's own links join two:
+        // children of one parent, and two stations under one key.
+        val complexOf = Array<Set<String>>(n) { i -> assigned?.keys?.get(i)?.let { setOf(it) } ?: emptySet() }
+        // Which groups hold a tram stop kept apart from stations, and which a station complex.
+        val tramIn = BooleanArray(n) { i ->
+            assigned != null && OsmStations.tramStop(use[i]) && assigned.keys[i].let { k -> k == null || assigned.complexes[k]?.tram == true }
         }
-        return clusters.map { cl ->
-            if (cl.size == 1) cl.first()
-            else cl.first().copy(
-                name = displayName(cl.map { it.name }),
-                siblingIds = (cl.drop(1).map { it.stopId } + cl.flatMap { it.siblingIds }).distinct(),
-            )
+        val stationIn = BooleanArray(n) { i -> assigned?.keys?.get(i)?.let { k -> assigned.complexes[k]?.tram == false } ?: false }
+        fun find(i: Int): Int {
+            var r = i
+            while (up[r] != r) r = up[r]
+            var j = i
+            while (up[j] != r) { val next = up[j]; up[j] = r; j = next }
+            return r
+        }
+        fun join(a: Int, b: Int, crossing: Boolean = false, parent: Boolean = false, sameSpot: Boolean = false): Boolean {
+            val ra = find(a); val rb = find(b)
+            if (ra == rb) return true
+            if (!parent && !sameSpot && ((tramIn[ra] && stationIn[rb]) || (stationIn[ra] && tramIn[rb]))) return false
+            val ka = complexOf[ra]; val kb = complexOf[rb]
+            if (!crossing && !parent && ka.isNotEmpty() && kb.isNotEmpty() && ka.none { it in kb }) return false
+            val lo = minOf(ra, rb)
+            up[maxOf(ra, rb)] = lo
+            complexOf[lo] = if (kb.isEmpty()) ka else if (ka.isEmpty()) kb else ka + kb
+            tramIn[lo] = tramIn[ra] || tramIn[rb]
+            stationIn[lo] = stationIn[ra] || stationIn[rb]
+            return true
+        }
+        if (assigned != null) {
+            val firstOf = HashMap<String, Int>()
+            for (i in 0 until n) {
+                val k = assigned.keys[i] ?: continue
+                val first = firstOf.getOrPut(k) { i }
+                if (first != i) join(first, i)
+            }
+        }
+        // Meters on a plane through the first stop: a reply spans a few kilometers.
+        val mPerLng = 111_320.0 * Math.cos(Math.toRadians(use[0].lat))
+        val xs = DoubleArray(n) { use[it].lon * mPerLng }
+        val ys = DoubleArray(n) { use[it].lat * 111_320.0 }
+        val feeds = Array(n) { feedOf(use[it].stopId) }
+        fun d2(i: Int, j: Int): Double { val dx = xs[i] - xs[j]; val dy = ys[i] - ys[j]; return dx * dx + dy * dy }
+        fun acrossFeeds(i: Int, j: Int) = feeds[i] != null && feeds[j] != null && feeds[i] != feeds[j]
+        fun joinWithin(members: List<Int>, meters: Double, across: Boolean = false, oneFeedCrosses: Boolean = false, sameSpot: Boolean = false) {
+            for (a in members.indices) for (b in a + 1 until members.size) {
+                val i = members[a]; val j = members[b]
+                if ((!across || acrossFeeds(i, j)) && d2(i, j) < meters * meters) join(i, j, oneFeedCrosses && feeds[i] != null && feeds[i] == feeds[j], sameSpot = sameSpot)
+            }
+        }
+        val firstOfParent = HashMap<String, Int>()
+        for (i in 0 until n) {
+            val parent = use[i].parentId ?: continue
+            val first = firstOfParent.getOrPut(parent) { i }
+            if (first != i) join(first, i, parent = true)
+        }
+        joinWithin((0 until n).toList(), COLOCATED_M, sameSpot = true)
+        // A metro or rail station and a bus stop under one name stay apart (#999); a tram stop
+        // still pairs with the bus stop of the same name.
+        for ((key, members) in (0 until n).groupBy { stopKey(use[it].name) to railStation(use[it]) }) if (key.first.isNotEmpty()) joinWithin(members, radiusM)
+        val allStations = (0 until n).filter { isStation(use[it]) }
+        for ((key, members) in allStations.groupBy { stationKey(use[it].name) }) {
+            if (key.isEmpty()) continue
+            joinWithin(members, STATION_MERGE_M, oneFeedCrosses = true)
+        }
+        val coded = HashMap<String, MutableList<Int>>()
+        for (i in allStations) if (feeds[i] != null) for (c in stationCodes(use[i])) coded.getOrPut(c) { ArrayList() } += i
+        for (members in coded.values) if (members.size > 1) joinWithin(members, CODE_MERGE_M, across = true)
+        if (nameMatch) {
+            val stations = allStations.filter { feeds[it] != null && !cornerName(use[it].name) }
+            val words = allStations.associateWith { looseWords(use[it].name) }
+            // Candidate pairs, nearest first: (squared distance, a, b).
+            val pairs = ArrayList<Triple<Double, Int, Int>>()
+            for (a in stations.indices) for (b in a + 1 until stations.size) {
+                val i = stations[a]; val j = stations[b]
+                if (feeds[i] == feeds[j]) continue
+                val d2 = d2(i, j)
+                if (d2 < STATION_MERGE_M * STATION_MERGE_M && namesNest(words.getValue(i), words.getValue(j))) pairs += Triple(d2, i, j)
+            }
+            if (pairs.isNotEmpty()) {
+                // The feeds each group has a station stop from, by root.
+                val feedsOf = HashMap<Int, MutableSet<String>>()
+                for (i in stations) feedsOf.getOrPut(find(i)) { HashSet() } += feeds[i]!!
+                for ((_, i, j) in pairs.sortedBy { it.first }) {
+                    val ri = find(i); val rj = find(j)
+                    if (ri == rj) continue
+                    val fi = feedsOf.getValue(ri); val fj = feedsOf.getValue(rj)
+                    if (fi.any { it in fj }) continue
+                    if (!join(ri, rj)) continue
+                    feedsOf[find(ri)] = HashSet(fi).apply { addAll(fj) }
+                }
+            }
+            // Intercity stops named for their city: each such group joins the nearest station of
+            // another feed, unless a station around it shares a word of its name (King's Cross).
+            val byRoot = allStations.groupBy { find(it) }
+            val cityRoots = byRoot.filterValues { m -> m.all { feeds[it] != null && intercityOnly(use[it]) } }.keys
+            val links = ArrayList<Pair<Int, Int>>()
+            for (root in cityRoots) {
+                val members = byRoot.getValue(root)
+                val mine = members.mapTo(HashSet()) { feeds[it] }
+                val named = members.flatMapTo(HashSet()) { m -> words.getValue(m).filter { telling(it) } }
+                if (named.isEmpty()) continue
+                var best = -1
+                var bestD2 = ACROSS_FEEDS_M * ACROSS_FEEDS_M
+                var clash = false
+                for (j in allStations) {
+                    if (feeds[j] == null || feeds[j] in mine || find(j) == root) continue
+                    val dj = members.minOf { d2(it, j) }
+                    if (dj >= ACROSS_FEEDS_M * ACROSS_FEEDS_M) continue
+                    if (words.getValue(j).any { it in named }) { clash = true; break }
+                    if (cornerName(use[j].name) || find(j) in cityRoots) continue
+                    if (dj < bestD2) { bestD2 = dj; best = j }
+                }
+                if (!clash && best >= 0) links += root to best
+            }
+            for ((a, b) in links) join(a, b)
+        }
+        // A group that holds several complexes shows the one most of its stops joined.
+        return (0 until n).groupBy { find(it) }.values.map { g ->
+            val key = assigned?.let { a -> g.mapNotNull { a.keys[it] }.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key }
+            g.map { use[it] } to key?.let { assigned.complexes[it] }
         }
     }
+
+    /** A stop where only long-distance, high-speed or night trains call, and perhaps coaches or
+     *  buses: Amtrak, VIA Rail, SNCF's international stops. */
+    internal fun intercityOnly(stop: MapStop): Boolean =
+        stop.modes.any { it in INTERCITY_MODES } && stop.modes.all { it in INTERCITY_MODES || kindOf(it) == Kind.BUS }
+
+    private val INTERCITY_MODES = setOf("LONG_DISTANCE", "HIGHSPEED_RAIL", "NIGHT_RAIL")
+
+    /**
+     * The station codes in a stop's id and its parent's id, after the feed tag. One station code
+     * shared by two feeds is one station, whatever each calls it ([stopIcons]):
+     * - a UIC station number, seven digits (two for the country, five for the station), alone or
+     *   inside a longer id and with any leading zeros: "8101003", "Parent8101003", "S8814001",
+     *   "INTL-8503000", "1:008020347", "000008600626", "007171801". It is "uic:8101003";
+     * - the nine-digit form Trenitalia and Sweden's Trafiklab use, the country, "00", then the
+     *   station: "800020347" is "uic:8020347", "860000626" is "uic:8600626";
+     * - SNCF's eight digits after "OCE", the UIC number and a check digit: "StopArea:OCE87271007"
+     *   is "uic:8727100";
+     * - a DHID stop place, the German and Austrian stop id several feeds copy, with a "P" before a
+     *   parent's: "de:09162:100:5:7" and "Pat:49:1349" are "dhid:de:09162:100" and "dhid:at:49:1349".
+     * Amtrak's three-letter codes, Renfe's and Trenitalia's five-digit station numbers, CZPTT's
+     * "CZ:57076" and Swiss SLOIDs appear in no other feed's ids and are not read. A code never keeps
+     * two stops apart: one station can carry several (München Hbf is 8000261 and 8020347).
+     */
+    internal fun stationCodes(stop: MapStop): Set<String> {
+        val out = HashSet<String>(4)
+        for (id in listOfNotNull(stop.stopId, stop.parentId)) {
+            val local = id.substringAfter('_', "")
+            if (local.isEmpty()) continue
+            DHID.find(local)?.let { out += "dhid:" + it.groupValues[1] }
+            OCE.find(local)?.let { out += "uic:" + it.groupValues[1].take(7) }
+            if (local.length == 9 && local.all { it in '0'..'9' } && local[0] != '0' && local.startsWith("00", 2)) {
+                out += "uic:" + local.take(2) + local.substring(4)
+            }
+            for (m in DIGIT_RUN.findAll(local)) {
+                val run = m.value.trimStart('0')
+                if (run.length == 7) out += "uic:$run"
+            }
+        }
+        return out
+    }
+
+    private val DHID = Regex("^P?([a-z]{2}:\\d+:\\d+)(?=$|[:_])")
+    private val OCE = Regex("OCE\\D*(\\d{8})(?!\\d)")
+    private val DIGIT_RUN = Regex("\\d+")
+
+    /** The feed a stop comes from: MOTIS prefixes every stop id with its dataset's tag and an
+     *  underscore ("gb-national-rail_9100LIVST1", "gb-dft-bods_9400ZZLULVT1"), and a parent id
+     *  carries its stop's tag. Null for an id with no tag. */
+    internal fun feedOf(stopId: String): String? = stopId.substringBefore('_', "").ifEmpty { null }
+
+    /** A name that joins two places with "/", "&", "@" or "at", outside any parenthesis: a street
+     *  stop at a corner ("Flinders Street Station/Swanston St #13", "Zürich, Bahnhofplatz/HB",
+     *  "Powell St & Market St"), which the looser station test leaves alone. "Hammersmith (H&C
+     *  Line)" is not one. */
+    internal fun cornerName(name: String): Boolean = CORNER.containsMatchIn(name.replace(PARENS, " "))
+
+    /**
+     * The words the looser station test compares ([namesNest]): [stopKey]'s folding with the
+     * spellings [spelledOut] evens out, apostrophes dropped, a platform suffix ([PLATFORM_SUFFIX])
+     * dropped, a leading "Gare du" ("Gare du Midi" is {midi}), a French "l'" or "d'" ("Paris Gare de
+     * l'Est" is {paris, gare, de, est}), the station and direction words
+     * dropped (also "estació", "estación", "estação"), then any parenthesis or bracket that ends
+     * the name, then the street-type, "Hbf", "nádr." and "Centralstation" abbreviations, a last
+     * "C" after another word read as "central" ("Stockholm C"), and the German and Danish vowels
+     * read alike however they are written ("MUENCHEN", "München"; "Koebenhavn", "København").
+     * "Liverpool Street Underground Station" is {liverpool, st}, "Shepherd's Bush (Central)
+     * Underground Station" is {shepherds, bush}, "Bond Street (Elizabeth line)" is {bond, st}.
+     */
+    internal fun looseWords(name: String): Set<String> {
+        val s = java.text.Normalizer.normalize(spelledOut(name), java.text.Normalizer.Form.NFKD).replace(MARKS, "").lowercase()
+            .replace(GARE_OF, "").replace(ELISION, "").replace(APOSTROPHES, "").replace(PLATFORM_SUFFIX, "").replace(ORDINAL, "$1")
+        val tokens = LOOSE_TOKEN.findAll(s).map { it.value }.filter { it !in LOOSE_DROP }.toMutableList()
+        while (tokens.isNotEmpty() && tokens.last()[0].let { it == '(' || it == '[' }) tokens.removeAt(tokens.size - 1)
+        val words = tokens.flatMap { t -> if (t[0] == '(' || t[0] == '[') WORD.findAll(t).map { it.value }.toList() else listOf(t) }
+            .map { STOP_ABBREV[it] ?: LOOSE_ABBREV[it] ?: it }
+            .filter { it !in LOOSE_DROP }
+            .toMutableList()
+        if (words.size >= 2 && words.last() == "c") words[words.size - 1] = "central"
+        return words.map { SPELLED_UMLAUT.replace(it.replace('ø', 'o').replace('æ', 'a'), "$1") }.toSet()
+    }
+
+    /** A station's name as its icon shows it: "King Station - Northbound Platform" is "King
+     *  Station", "Union Square/Market St Station Southbound" is "Union Square/Market St Station". */
+    internal fun stationLabel(name: String): String =
+        name.replace(PLATFORM_SUFFIX, "").replace(TRAILING_DIRECTION, "").trim().ifEmpty { name }
+
+    /** Two spellings of one name made one before any key: Taiwan's two forms of the first
+     *  character of 臺北 / 台北 (the railway and the high speed rail at Taipei Main Station), and
+     *  the Czech "hl. n." for "hlavní nádraží" ("Praha hl.n."). */
+    private fun spelledOut(name: String): String = name.replace('臺', '台').replace(HL_N, "hlavní nádraží")
+
+    /** Two station names nest when the shorter one's [looseWords] are all among the other's, one
+     *  of them is not a [GENERIC_WORDS] word, and the longer one adds a word that is not a street
+     *  type ([STREET_TYPES]): "Liverpool Street" and "London Liverpool Street", never "Hauptbahnhof"
+     *  and "Wien Hauptbahnhof Ost", nor Chicago's "LaSalle" (the CTA's Blue Line) and "LaSalle
+     *  Street" (Metra's terminal), two stations named for one street. */
+    internal fun namesNest(a: Set<String>, b: Set<String>): Boolean {
+        val (short, long) = if (a.size <= b.size) a to b else b to a
+        if (short.none { telling(it) } || !long.containsAll(short)) return false
+        val added = long - short
+        return added.isEmpty() || added.any { it !in STREET_TYPES }
+    }
+
+    /** A word that tells one station from another: not a [GENERIC_WORDS] word or a single letter. */
+    private fun telling(word: String): Boolean = word !in GENERIC_WORDS && !(word.length == 1 && word[0] in 'a'..'z')
+
+    /** A name that ends in a parenthesis naming a line: "Paddington (Circle and Hammersmith & City
+     *  lines)", "Bond Street (Elizabeth line)". One that names modes ("(Bus/Tram)", "(U, Tram)") is
+     *  not one. */
+    internal fun namesLine(name: String): Boolean =
+        TRAILING_PAREN.find(name.trim())?.let { m -> m.groupValues[1].lowercase().split(WORD_SPLIT).any { it == "line" || it == "lines" } } ?: false
+
+    /** One icon for a group: at the members' mean position, with every mode of every member. Its
+     *  board ids are the members' parent or own ids, the most used first, so a station with many
+     *  platforms leads; the rest are [MapStop.siblingIds]. A station shows the name most of its
+     *  station stops carry, the shortest on a tie ("Stratford (London)" over "Stratford
+     *  Underground Station"), without a platform's suffix or direction ([stationLabel]). An
+     *  intercity stop ([intercityOnly]) whose name shares no word with the icon's local and
+     *  regional station stops does not count: Amtrak's "Philadelphia" with SEPTA's stop shows "Gray
+     *  30th St Station". An all-caps name reads in title case ([displayName]). A group that stands
+     *  for an OSM station complex takes the complex's name and point. */
+    internal fun iconOf(group: List<MapStop>, complex: OsmStations.Complex? = null): MapStop {
+        if (complex != null) return iconOf(group).copy(name = complex.name, lat = complex.lat, lon = complex.lon)
+        if (group.size == 1) {
+            val only = group[0]
+            val shown = if (isStation(only)) stationLabel(only.name) else only.name
+            return when {
+                shown == shown.uppercase() && shown.any(Char::isLetter) -> only.copy(name = displayName(listOf(shown)))
+                shown != only.name -> only.copy(name = shown)
+                else -> only
+            }
+        }
+        val ids = group.groupingBy { it.parentId ?: it.stopId }.eachCount().entries.sortedByDescending { it.value }.map { it.key }
+        val head = group.first { (it.parentId ?: it.stopId) == ids[0] }
+        val stations = group.filter { isStation(it) }.let { st ->
+            // An intercity stop named for its city ("Philadelphia") does not name the station.
+            val local = st.filter { !intercityOnly(it) }.map { s -> looseWords(s.name) }
+            st.filter { s -> !intercityOnly(s) || looseWords(s.name).any { w -> telling(w) && local.any { w in it } } }.ifEmpty { st }
+        }
+        val names = if (stations.isEmpty()) group.map { it.name }.distinct()
+        else stations.groupingBy { stationLabel(it.name) }.eachCount().entries
+            .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key.length }).map { it.key }
+        return head.copy(
+            name = displayName(names),
+            lat = group.sumOf { it.lat } / group.size,
+            lon = group.sumOf { it.lon } / group.size,
+            siblingIds = (ids.drop(1) + group.flatMap { it.siblingIds }).distinct().filter { it != ids[0] },
+            modes = group.flatMap { it.modes }.distinct(),
+        )
+    }
+
+    /**
+     * The key two stations must share to be one icon ([stopIcons]): [stopKey] without the words that
+     * only say it is a station ("Underground Station", "DLR", "line") or a platform's direction
+     * ("Northbound", "Outbound"), with "Hbf" read as "Hauptbahnhof", "nádr." as "nádraží", the
+     * spellings [spelledOut] evens out, and apostrophes dropped ("Shepherd's Bush", "Shepherds
+     * Bush"). A platform suffix goes ([PLATFORM_SUFFIX]: "King Station - Northbound Platform" is
+     * "king", "München Hbf Gl.5-10" is "munchen hauptbahnhof"). A parenthesis that ends the name
+     * goes when no line or mode word is in it: "Stratford (London)" is "stratford", while "Bond
+     * Street (Elizabeth line)" keeps "elizabeth". Keys match whole, never by prefix: "Shepherd's
+     * Bush" and "Shepherd's Bush Market" are two stations.
+     */
+    fun stationKey(name: String): String {
+        var s = spelledOut(name.replace(APOSTROPHES, "")).replace(PLATFORM_SUFFIX, "").trim()
+        TRAILING_PAREN.find(s)?.let { m ->
+            val inner = m.groupValues[1].lowercase().split(WORD_SPLIT).filter { it.isNotEmpty() }
+            if (inner.none { it in LINE_WORDS }) s = s.substring(0, m.range.first)
+        }
+        return stopKey(s).split('|').map { part ->
+            part.split(' ').map { STATION_ABBREV[it] ?: it }
+                .filter { it.isNotEmpty() && it !in STATION_WORDS && it !in DIRECTION_WORDS }.joinToString(" ")
+        }.filter { it.isNotEmpty() }.sorted().joinToString("|")
+    }
+
+    private val STATION_WORDS = setOf("station", "stn", "underground", "tube", "metro", "subway", "railway", "rail", "train", "dlr", "line")
+    /** Which way a platform's trains go: Toronto's subway and San Francisco's Central Subway name
+     *  each platform of a station by it. */
+    private val DIRECTION_WORDS = setOf("northbound", "southbound", "eastbound", "westbound", "inbound", "outbound")
+    /** The words [looseWords] drops: the station and direction words, and "station" in Catalan,
+     *  Spanish and Portuguese ("Sants Estació"). */
+    private val LOOSE_DROP = STATION_WORDS + DIRECTION_WORDS + setOf("estacio", "estacion", "estacao")
+    /** Words that keep a parenthesis in a station's key: it names a line or a mode. */
+    private val LINE_WORDS = STATION_WORDS - setOf("station", "stn") + setOf("lines", "overground", "tram", "tramlink", "bus", "coach", "ferry")
+    private val STATION_ABBREV = mapOf("hbf" to "hauptbahnhof", "bhf" to "bahnhof", "nadr" to "nadrazi")
+    private val LOOSE_ABBREV = STATION_ABBREV + mapOf("int" to "international", "intl" to "international", "centralstation" to "central")
+    /** Words that say what kind of place a name is, not which: a name of only these (and single
+     *  letters) never nests in another ([namesNest]). */
+    private val GENERIC_WORDS = setOf(
+        "central", "centre", "center", "centrale", "city", "main", "international", "airport", "terminal", "terminus",
+        "hauptbahnhof", "bahnhof", "hlavni", "nadrazi", "gare", "stazione", "st", "av", "rd", "blvd", "pl", "dr", "pkwy", "sq",
+        "the", "of", "and", "at", "de", "du", "des", "la", "le", "les", "der", "die", "das", "am", "an",
+    )
+    /** The street types as [stopKey] abbreviates them. */
+    private val STREET_TYPES = setOf("st", "av", "rd", "blvd", "pl", "dr", "pkwy", "sq")
+    /** A platform named after its station: " - Northbound Platform [Towards Finch]" (Toronto's
+     *  subway), " Gl.5-10" or " Gleis 3" (German tracks). */
+    private val PLATFORM_SUFFIX = Regex("\\s+-\\s+[^-]*\\bplatform\\b.*$|\\s+(?:gl\\.|gleis\\s)\\s*\\d[\\w ,.\\-\u2013]*$", RegexOption.IGNORE_CASE)
+    /** "Gare du", "Gare de la", "Gare d'" at the front of a folded name: French for "the station of". */
+    private val GARE_OF = Regex("^gare\\s+(?:de\\s+la\\s+|de\\s+l['’]|du\\s+|des\\s+|de\\s+|d['’])")
+    /** French "l'" or "d'" before a word: "Paris Gare de l'Est" reads "est", as "Gare de l'Est" does. */
+    private val ELISION = Regex("\\b[ld]['’](?=\\p{L})")
+    private val HL_N = Regex("\\bhl\\.\\s?n\\b\\.?", RegexOption.IGNORE_CASE)
+    /** "ae", "oe", "ue", the transliterations of "ä", "ö" and "ü", read as the bare vowel. */
+    private val SPELLED_UMLAUT = Regex("([aou])e")
+    private val TRAILING_DIRECTION = Regex("[\\s/]+(?:north|south|east|west|in|out)bound$", RegexOption.IGNORE_CASE)
+    /** "/", "&", "@" or "at" between two places ([cornerName]). */
+    private val CORNER = Regex("[/&@]|\\sat\\s", RegexOption.IGNORE_CASE)
+    private val PARENS = Regex("\\([^()]*\\)")
+    private val APOSTROPHES = Regex("['’ʼ`]")
+    private val TRAILING_PAREN = Regex("\\(([^()]*)\\)\\s*$")
+    private val WORD_SPLIT = Regex("[^\\p{L}\\p{N}]+")
+    private val WORD = Regex("[\\p{L}\\p{N}]+")
+    /** A word, or a whole parenthesis or bracket. */
+    private val LOOSE_TOKEN = Regex("\\([^()]*\\)|\\[[^\\[\\]]*\\]|[\\p{L}\\p{N}]+")
 
     /** The comparison key for a stop name: case, "42nd" / "42", "&" / "/" / "at", street-type and
      *  compass abbreviations, and the ORDER of the two cross streets all stop mattering, so
@@ -376,28 +1049,71 @@ object Transitous {
             .replace(AFTER_SLASH) { "/" + it.groupValues[1].uppercase() }
     }
 
+    /**
+     * A live time more than [EARLY_DOUBT_S] before its timetable time is not shown (#946). A
+     * vehicle waiting to start its run already reports its position, and the feed then predicts it
+     * as on its way: a stop two minutes from the start read "2 min" for a bus leaving in twelve.
+     * Running that early is rare, so the timetable time is shown instead, without the live mark.
+     * Returns the live time when it is trusted, else null.
+     */
+    internal fun trustLive(liveSec: Long?, schedSec: Long?): Long? = when {
+        liveSec == null -> null
+        schedSec != null && schedSec - liveSec > EARLY_DOUBT_S -> null
+        else -> liveSec
+    }
+    const val EARLY_DOUBT_S = 180L
+
     private const val PAIR_MERGE_M = 160.0
+    /** Two stations with one [stationKey] this close are one icon. It reaches Stratford's DLR
+     *  platforms, 145 m from the national rail stop, and stays under the 168 m between
+     *  Hammersmith's two stations, which also differ by line name (London, 2026-12-08). */
+    private const val STATION_MERGE_M = 160.0
+    /** An intercity stop named for its city joins the nearest station of another feed this close
+     *  ([stopIcons]): Los Angeles' Metro platform at Union Station is 187 m from Amtrak's stop
+     *  (2026-12-09). Equal names keep [STATION_MERGE_M]: New York's PATH and subway "World Trade
+     *  Center", 182 m apart, are two pins on Google Maps. */
+    private const val ACROSS_FEEDS_M = 200.0
+    /** Two stations of different feeds with one [stationCodes] code this close are one icon. UIC
+     *  numbers shared in 83 boxes around big stations were at most 281 m apart (Prague's main
+     *  station in the Hungarian feed, 2026-12-09). A DHID covers a whole station, up to 476 m at
+     *  Vienna's main station, whose farther stops join through nearer ones. */
+    private const val CODE_MERGE_M = 300.0
+    /** The most ids one board asks for, each a request of up to 50 departures. A London
+     *  interchange is two or three; Vienna's main station in every feed that lists it is more than
+     *  this, and the service already answers each of them with the others' departures. */
+    const val BOARD_MAX_IDS = 8
     private const val LAP_SAME_STOP_M = 30.0
+    /** Stops this close are one stop whatever their names: one corner in several feeds (MTA's
+     *  per-borough bus feeds, NY Waterway's own spelling; 132 stops around Bryant Park, 107 pairs
+     *  within 30 m), or a station complex's several parents. A BRT's NB and SB platforms 11 m
+     *  apart stay two. */
     private const val COLOCATED_M = 3.0
 
     /** Pure grouping of raw stop times into the board model (unit-tested; no network). */
-    internal fun buildBoard(times: List<StopTime>, stationName: String?, nowMs: Long = System.currentTimeMillis()): StopDepartures? {
+    internal fun buildBoard(
+        times: List<StopTime>,
+        stationName: String?,
+        nowMs: Long = System.currentTimeMillis(),
+        twins: Boolean = app.vela.core.data.OpenServiceDials.departureTwins(),
+    ): StopDepartures? {
         data class Key(val label: String?, val headsign: String?)
         val groups = LinkedHashMap<Key, MutableList<StopTime>>()
-        for (t in times) {
-            if (t.place.cancelled || t.cancelled || t.tripCancelled) continue
+        val running = times.filter { t -> !(t.place.cancelled || t.cancelled || t.tripCancelled) }
+        for (t in if (twins) withoutTwins(running) else running) {
             groups.getOrPut(Key(t.routeShortName, t.headsign)) { mutableListOf() }.add(t)
         }
         if (groups.isEmpty()) return null
         val lines = groups.map { (k, ts) ->
             val deps = ts.mapNotNull { t ->
-                val iso = t.place.departure ?: t.place.scheduledDeparture ?: return@mapNotNull null
-                val epoch = parseIso(iso) ?: return@mapNotNull null
+                val sched = t.place.scheduledDeparture?.let { parseIso(it) }
+                val live = trustLive(t.place.departure?.let { parseIso(it) }, sched)
+                val epoch = live ?: sched ?: return@mapNotNull null
                 StopDeparture(
                     clockText = clockText(epoch, t.place.tz),
                     epochSec = epoch,
                     // realTime = the feed is live-tracking this run; that's the green-dot signal.
-                    realtime = t.realTime,
+                    // Not when its live time was too early to trust (trustLive).
+                    realtime = t.realTime && live != null,
                     tripId = t.tripId,
                 )
             }.sortedBy { it.epochSec ?: Long.MAX_VALUE }
@@ -408,11 +1124,14 @@ object Transitous {
                 // on, so collapse on the epoch (tripIds differ across agency copies - can't key
                 // on those).
                 .distinctBy { it.epochSec }
+            val first = ts.firstOrNull()
+            val (fill, text) = LineColors.pick(first?.routeColor, first?.routeTextColor, first?.agencyName, listOf(first?.routeShortName, first?.routeLongName))
             StopDepartureLine(
                 label = k.label,
-                mode = modeOf(ts.firstOrNull()?.mode),
+                mode = modeOf(first?.mode),
                 headsign = k.headsign,
-                colorHex = ts.firstOrNull()?.routeColor?.takeIf { it.isNotBlank() }?.let { if (it.startsWith("#")) it else "#$it" },
+                colorHex = fill,
+                textColorHex = text,
                 headwayText = null,
                 upcoming = deps,
             )
@@ -439,6 +1158,7 @@ object Transitous {
         val displayName: String? = null,
         val routeColor: String? = null,
         val routeTextColor: String? = null,
+        val agencyName: String? = null,
         val realTime: Boolean = false,
         val cancelled: Boolean = false,
     )
@@ -468,7 +1188,7 @@ object Transitous {
      * to the itinerary-reuse path.
      */
     fun tripStops(http: OkHttpClient, tripId: String, atLat: Double, atLng: Double, atEpochSec: Long? = null): TransitStep? {
-        val body = get(http, "$BASE/api/v1/trip?tripId=${URLEncoder.encode(tripId, "UTF-8")}") ?: return null
+        val body = get(http, "${base()}/api/v1/trip?tripId=${URLEncoder.encode(tripId, "UTF-8")}") ?: return null
         val leg = runCatching { json.decodeFromString<TripResp>(body).legs.firstOrNull() }.getOrNull() ?: return null
         return buildTripStep(leg, atLat, atLng, atEpochSec)
     }
@@ -502,13 +1222,14 @@ object Transitous {
         val lapEnd = passes.firstOrNull { it > idx }?.let { it + 1 } ?: all.size
         val prior = all.subList(lapStart, idx).map { st -> stopTime(st, legCanceled = leg.cancelled) }
         val mapped = all.subList(idx, lapEnd).map { st -> stopTime(st, legCanceled = leg.cancelled) }
+        val (fill, text) = LineColors.pick(leg.routeColor, leg.routeTextColor, leg.agencyName, listOf(leg.routeShortName, leg.displayName))
         return TransitStep(
             mode = modeOf(leg.mode),
             line = TransitLine(
                 name = leg.routeShortName ?: leg.displayName ?: "",
                 mode = modeOf(leg.mode),
-                colorHex = leg.routeColor?.takeIf { it.isNotBlank() }?.let { if (it.startsWith("#")) it else "#$it" },
-                textColorHex = leg.routeTextColor?.takeIf { it.isNotBlank() }?.let { if (it.startsWith("#")) it else "#$it" },
+                colorHex = fill,
+                textColorHex = text,
             ),
             headsign = leg.headsign,
             boardStop = mapped.first(),
@@ -522,10 +1243,9 @@ object Transitous {
     }
 
     private fun stopTime(st: TripStop, legCanceled: Boolean): TransitStopTime {
-        val shown = st.departure ?: st.arrival ?: st.scheduledDeparture ?: st.scheduledArrival
         val sched = st.scheduledDeparture ?: st.scheduledArrival
-        val shownEpoch = shown?.let { parseIso(it) }
         val schedEpoch = sched?.let { parseIso(it) }
+        val shownEpoch = trustLive((st.departure ?: st.arrival)?.let { parseIso(it) }, schedEpoch) ?: schedEpoch
         val moved = schedEpoch != null && shownEpoch != null && schedEpoch != shownEpoch
         return TransitStopTime(
             name = st.name,
@@ -550,7 +1270,7 @@ object Transitous {
      *  buses that ARRIVE before 08:30 whenever Google's answer was empty and this one was shown:
      *  issue #649.) */
     internal fun planUrl(origin: LatLng, destination: LatLng, timeMode: Int, timeEpochSec: Long?, prefer: Set<Int>, max: Int = PLAN_MAX): String = buildString {
-        append(BASE).append("/api/v1/plan?fromPlace=").append(origin.lat).append(',').append(origin.lng)
+        append(base()).append("/api/v1/plan?fromPlace=").append(origin.lat).append(',').append(origin.lng)
         append("&toPlace=").append(destination.lat).append(',').append(destination.lng)
         append("&numItineraries=").append(max)
         if (timeEpochSec != null && timeMode != 0) {
@@ -598,7 +1318,7 @@ object Transitous {
      */
     fun legShape(http: OkHttpClient, board: LatLng, alight: LatLng, departEpochSec: Long?): List<LatLng>? {
         val url = buildString {
-            append(BASE).append("/api/v1/plan?fromPlace=").append(board.lat).append(',').append(board.lng)
+            append(base()).append("/api/v1/plan?fromPlace=").append(board.lat).append(',').append(board.lng)
             append("&toPlace=").append(alight.lat).append(',').append(alight.lng)
             // No maxTransfers: the public instance answers nothing at all with maxTransfers=0
             // (seen 2026-10-07); a leg is matched by its two stops instead.
@@ -647,7 +1367,154 @@ object Transitous {
         return (0 until its.length()).mapNotNull { i -> runCatching { parseItinerary(its.getJSONObject(i), origin, destination) }.getOrNull() }
     }
 
-    private fun parseItinerary(it: JSONObject, origin: LatLng, destination: LatLng): TransitItinerary? {
+    // --- bike share in directions ----------------------------------------------------------------
+
+    @Serializable private data class GroupsReply(val providerGroups: List<ProviderGroupDto>)
+    @Serializable private data class ProviderGroupDto(val id: String = "", val formFactors: List<String> = emptyList())
+
+    /**
+     * The bike-share systems with stations around a trip (SPEC 8, Bike share in directions), over
+     * the box around both ends padded by [GROUPS_PAD_M] ([bikeShareGroupsInBox]). Null on any
+     * failure, empty where there is no such system.
+     */
+    fun bikeShareGroups(http: OkHttpClient, a: LatLng, b: LatLng): List<String>? {
+        val box = paddedBox(a, b, GROUPS_PAD_M)
+        return bikeShareGroupsInBox(http, box[0], box[1], box[2], box[3])
+    }
+
+    /**
+     * The provider groups in a box that rent bicycles from stations: every group with bicycles,
+     * from one `rentals` request without providers or stations (256 bytes in central Oslo; with
+     * providers, a car-share operator's model list made it 912 KB), less the groups whose
+     * operators publish parking spots ([isSpotsGroup]). A group not seen before this session has
+     * its stations in the box asked for once, which teaches the station rules about it
+     * ([bikeStationsOf]). Null on any failure, empty where there is no such system.
+     */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    fun bikeShareGroupsInBox(
+        http: OkHttpClient, south: Double, west: Double, north: Double, east: Double,
+    ): List<String>? = if (off()) null else runCatching {
+        val url = withLanguage(
+            "${base()}/api/v1/rentals?min=${coord(south)},${coord(west)}&max=${coord(north)},${coord(east)}" +
+                "&withProviders=false&withStations=false&withVehicles=false&withZones=false",
+        )
+        val groups = http.newCall(Request.Builder().url(url).header("User-Agent", UA).build()).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val body = resp.body ?: return null
+            bikeGroupsOf(json.decodeFromStream(GroupsReply.serializer(), body.byteStream()))
+        }
+        val unknown = groups.filter { it !in groupsSeen }
+        if (unknown.isNotEmpty()) {
+            bikeStationsInBox(http, south, west, north, east, unknown) ?: return null
+            groupsSeen += unknown
+        }
+        stationGroups(groups)
+    }.getOrNull()
+
+    /** Public for the parser test: the groups in a reply that rent bicycles from stations, by what
+     *  this session has learned. Null when the reply does not parse. */
+    fun parseBikeShareGroups(text: String): List<String>? =
+        runCatching { stationGroups(bikeGroupsOf(json.decodeFromString(GroupsReply.serializer(), text))) }.getOrNull()
+
+    // A comma in an id would split the planner's list, so such a group is left out.
+    private fun bikeGroupsOf(reply: GroupsReply): List<String> = reply.providerGroups
+        .filter { g -> g.id.isNotBlank() && ',' !in g.id && "BICYCLE" in g.formFactors }
+        .map { it.id }
+        .distinct()
+
+    private fun stationGroups(groups: List<String>): List<String> {
+        val skip = bikeShareSkip.map { it.lowercase(Locale.ROOT) }.toSet()
+        return groups.filter { g -> !isSpotsGroup(g) && g.trim().lowercase(Locale.ROOT) !in skip }
+    }
+
+    /** The box around two points padded by [padM] meters, `[south, west, north, east]`. */
+    fun paddedBox(a: LatLng, b: LatLng, padM: Double): DoubleArray {
+        val dLat = padM / 111_320.0
+        val dLng = padM / (111_320.0 * Math.cos(Math.toRadians((a.lat + b.lat) / 2)))
+        return doubleArrayOf(
+            minOf(a.lat, b.lat) - dLat, minOf(a.lng, b.lng) - dLng,
+            maxOf(a.lat, b.lat) + dLat, maxOf(a.lng, b.lng) + dLng,
+        )
+    }
+
+    /** The planner request for bike-share trips: a bicycle of one of [groups] from one station to
+     *  another, alone (`direct`) or before or after a transit ride, leaving now. It is a request
+     *  of its own: with `RENTAL` among the direct modes the planner drops every transit trip
+     *  slower than the fastest direct one. Its time limits are raised past the planner's
+     *  defaults: a bike alone up to [BIKE_MAX_DIRECT_S], a bike before or after transit up to
+     *  [BIKE_MAX_PREPOST_S]. At the default 30 min, a trip a bike of your own rides in 27 had
+     *  no bike-share trip alone, since the walks to and from the stations are counted too. */
+    internal fun bikeSharePlanUrl(origin: LatLng, destination: LatLng, groups: Collection<String>): String = buildString {
+        val g = groups.joinToString(",") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
+        append(base()).append("/api/v1/plan?fromPlace=").append(coord(origin.lat)).append(',').append(coord(origin.lng))
+        append("&toPlace=").append(coord(destination.lat)).append(',').append(coord(destination.lng))
+        append("&numItineraries=").append(BIKE_PLAN_MAX)
+        append("&directModes=RENTAL&preTransitModes=WALK,RENTAL&postTransitModes=WALK,RENTAL")
+        append("&directRentalFormFactors=BICYCLE&preTransitRentalFormFactors=BICYCLE&postTransitRentalFormFactors=BICYCLE")
+        append("&maxDirectTime=").append(BIKE_MAX_DIRECT_S)
+        append("&maxPreTransitTime=").append(BIKE_MAX_PREPOST_S)
+        append("&maxPostTransitTime=").append(BIKE_MAX_PREPOST_S)
+        append("&directRentalProviderGroups=").append(g)
+        append("&preTransitRentalProviderGroups=").append(g)
+        append("&postTransitRentalProviderGroups=").append(g)
+    }
+
+    /** Bike-share trips from [origin] to [destination] on the docked systems [groups], leaving now
+     *  ([parseBikeSharePlan]). Empty on any failure or with no group. */
+    fun planBikeShare(http: OkHttpClient, origin: LatLng, destination: LatLng, groups: Collection<String>): List<TransitItinerary> {
+        if (groups.isEmpty()) return emptyList()
+        val body = get(http, bikeSharePlanUrl(origin, destination, groups)) ?: return emptyList()
+        val now = System.currentTimeMillis() / 1000
+        return runCatching { parseBikeSharePlan(body, origin, destination, groups.toSet(), now) }.getOrDefault(emptyList())
+    }
+
+    /** The bike-share trips in a plan reply, pure and fixture-tested: the `direct` answers and the
+     *  transit ones that hold a bike leg, every rented vehicle a bicycle of [groups] taken from one
+     *  station and returned to another. A later run of the same trip is the same choice here, so
+     *  only its earliest arrival stays. With [nowSec], a trip that leaves more than
+     *  [BIKE_LATE_START_S] after it is dropped: the bikes and docks it was planned on are the
+     *  stations' now, and a night's search otherwise came back with the first bus of the morning.
+     *  At most [BIKE_PLAN_MAX], earliest arrival first, then the shortest. */
+    internal fun parseBikeSharePlan(json: String, origin: LatLng, destination: LatLng, groups: Set<String>, nowSec: Long? = null): List<TransitItinerary> {
+        val root = JSONObject(json)
+        val trips = ArrayList<TransitItinerary>()
+        // The planner gives a bike-only trip's places no time zone, and the transit trips in the
+        // same reply theirs: without it a bike-only card read the phone's clock beside the others'
+        // local one.
+        val zone = replyZone(root)
+        for (key in listOf("direct", "itineraries")) {
+            val arr = root.optJSONArray(key) ?: continue
+            for (i in 0 until arr.length()) {
+                runCatching { parseItinerary(arr.getJSONObject(i), origin, destination, groups, zone) }.getOrNull()
+                    ?.takeIf { t -> t.steps.any { it.mode == TransitMode.BIKE_SHARE } }
+                    ?.takeIf { t -> nowSec == null || (t.departureEpochSec ?: nowSec) <= nowSec + BIKE_LATE_START_S }
+                    ?.let { trips += it }
+            }
+        }
+        return trips
+            .sortedWith(compareBy({ it.arrivalEpochSec ?: Long.MAX_VALUE }, { (it.arrivalEpochSec ?: 0L) - (it.departureEpochSec ?: 0L) }))
+            .distinctBy { t -> t.steps.joinToString("|") { s -> "${s.mode}:${s.line?.name}:${s.boardStop?.name}:${s.alightStop?.name}" } }
+            .take(BIKE_PLAN_MAX)
+    }
+
+    /** One itinerary. With [bikeGroups] (a bike-share plan), every `RENTAL` leg must be a docked
+     *  bike of one of those systems ([bikeShareStep]), or the itinerary is not one Vela shows. */
+    /** The first time zone any place in a plan reply carries, or null. */
+    private fun replyZone(root: JSONObject): String? {
+        for (key in listOf("itineraries", "direct")) {
+            val arr = root.optJSONArray(key) ?: continue
+            for (i in 0 until arr.length()) {
+                val legs = arr.optJSONObject(i)?.optJSONArray("legs") ?: continue
+                for (j in 0 until legs.length()) {
+                    val leg = legs.optJSONObject(j) ?: continue
+                    for (end in listOf("from", "to")) leg.optJSONObject(end)?.optString("tz", "")?.takeIf { it.isNotBlank() }?.let { return it }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun parseItinerary(it: JSONObject, origin: LatLng, destination: LatLng, bikeGroups: Set<String>? = null, zone: String? = null): TransitItinerary? {
         val legs = it.optJSONArray("legs") ?: return null
         val steps = ArrayList<TransitStep>()
         for (i in 0 until legs.length()) {
@@ -656,6 +1523,10 @@ object Transitous {
             val from = leg.optJSONObject("from"); val to = leg.optJSONObject("to")
             val start = parseIso(leg.optString("startTime", "")); val end = parseIso(leg.optString("endTime", ""))
             val secs = leg.optLong("duration", if (start != null && end != null) end - start else 0L)
+            if (mode == "RENTAL" && bikeGroups != null) {
+                steps += bikeShareStep(leg, secs, start, end, zone)?.takeIf { s -> s.rental?.groupId in bikeGroups } ?: return null
+                continue
+            }
             if (mode == "WALK" || mode == "BIKE" || mode == "CAR" || mode == "RENTAL") {
                 // A transfer walk between two stops, or the first/last mile: the app fetches the
                 // turn-by-turn steps for it on demand from the walk router, like the Google legs.
@@ -666,12 +1537,16 @@ object Transitous {
                 )
                 continue
             }
-            val tz = from?.optString("tz", null)
+            val tz = from?.optString("tz", null) ?: zone
+            val (fill, text) = LineColors.pick(
+                leg.optString("routeColor", ""), leg.optString("routeTextColor", ""), leg.optString("agencyName", ""),
+                listOf(leg.optString("routeShortName", ""), leg.optString("displayName", ""), leg.optString("routeLongName", "")),
+            )
             val line = TransitLine(
                 name = leg.optString("routeShortName", "").ifBlank { leg.optString("displayName", "") }.ifBlank { leg.optString("routeLongName", "") },
                 mode = modeOf(mode),
-                colorHex = leg.optString("routeColor", "").takeIf { it.isNotBlank() }?.let { "#" + it.removePrefix("#") },
-                textColorHex = leg.optString("routeTextColor", "").takeIf { it.isNotBlank() }?.let { "#" + it.removePrefix("#") },
+                colorHex = fill,
+                textColorHex = text,
             )
             val board = from?.let { stopTime(it, "departure", "scheduledDeparture", tz) }
             val alight = to?.let { stopTime(it, "arrival", "scheduledArrival", to.optString("tz", null) ?: tz) }
@@ -691,7 +1566,7 @@ object Transitous {
         }
         if (steps.none { it.line != null }) return null // a walk-only answer is not a transit trip
         val startEp = parseIso(it.optString("startTime", "")); val endEp = parseIso(it.optString("endTime", ""))
-        val firstTz = legs.getJSONObject(0).optJSONObject("from")?.optString("tz", null)
+        val firstTz = legs.getJSONObject(0).optJSONObject("from")?.optString("tz", null) ?: zone
         val lastTz = legs.getJSONObject(legs.length() - 1).optJSONObject("to")?.optString("tz", null) ?: firstTz
         var agency: String? = null
         for (i in 0 until legs.length()) legs.getJSONObject(i).optString("agencyName", "").takeIf { it.isNotBlank() }?.let { if (agency == null) agency = it }
@@ -703,13 +1578,53 @@ object Transitous {
         )
     }
 
+    /** A `RENTAL` leg as a bike-share ride: a bicycle taken from one station and returned to
+     *  another. Null for a vehicle that is not a bicycle, or one picked up or left anywhere but a
+     *  station (a free-floating bike's ends are not both `BIKESHARE`). */
+    private fun bikeShareStep(leg: JSONObject, secs: Long, start: Long?, end: Long?, zone: String? = null): TransitStep? {
+        val r = leg.optJSONObject("rental") ?: return null
+        if (r.optString("formFactor", "") !in BIKE_FORM_FACTORS) return null
+        val from = leg.optJSONObject("from") ?: return null
+        val to = leg.optJSONObject("to") ?: return null
+        if (from.optString("vertexType", "") != "BIKESHARE" || to.optString("vertexType", "") != "BIKESHARE") return null
+        val group = r.optString("providerGroupId", "")
+        val system = r.optString("systemName", "").trim().ifBlank { group.trim() }
+        val fromTz = from.optString("tz", null) ?: zone
+        val toTz = to.optString("tz", null) ?: fromTz
+        val pickup = TransitStopTime(
+            name = r.optString("fromStationName", "").trim().ifBlank { from.optString("name", "").trim() },
+            timeText = start?.let { clockText(it, fromTz) },
+            location = point(from),
+        )
+        val dropoff = TransitStopTime(
+            name = r.optString("toStationName", "").trim().ifBlank { to.optString("name", "").trim() },
+            timeText = end?.let { clockText(it, toTz) },
+            location = point(to),
+        )
+        return TransitStep(
+            mode = TransitMode.BIKE_SHARE, durationText = durationText(secs),
+            line = TransitLine(
+                name = system, mode = TransitMode.BIKE_SHARE,
+                colorHex = r.optString("color", "").trim().takeIf { it.isNotBlank() }?.let { "#" + it.removePrefix("#") },
+            ),
+            departText = pickup.timeText, arriveText = dropoff.timeText,
+            boardStop = pickup, alightStop = dropoff,
+            path = legPath(leg),
+            rental = app.vela.core.model.TransitRental(
+                providerId = r.optString("providerId", ""), groupId = group, system = system,
+                electric = r.optString("propulsionType", "") in ELECTRIC_PROPULSION,
+            ),
+        )
+    }
+
     private fun point(o: JSONObject): LatLng? {
         val lat = o.optDouble("lat", Double.NaN); val lng = o.optDouble("lon", Double.NaN)
         return if (lat.isNaN() || lng.isNaN()) null else LatLng(lat, lng)
     }
 
     private fun stopTime(o: JSONObject, liveKey: String, schedKey: String, tz: String?): TransitStopTime {
-        val live = parseIso(o.optString(liveKey, "")); val sched = parseIso(o.optString(schedKey, ""))
+        val sched = parseIso(o.optString(schedKey, ""))
+        val live = trustLive(parseIso(o.optString(liveKey, "")), sched)
         val shown = live ?: sched
         return TransitStopTime(
             name = o.optString("name", ""), code = o.optString("stopCode", "").takeIf { it.isNotBlank() },
@@ -736,6 +1651,18 @@ object Transitous {
     private const val PLAN_MAX = 5
     /** The chooser's vehicle numbers (Google's, issue #431) as the planner's mode names. */
     private val PLAN_MODES = mapOf(0 to "BUS", 1 to "SUBWAY", 2 to "RAIL", 3 to "TRAM")
+    /** Bike-share trips asked for, and the most kept. */
+    private const val BIKE_PLAN_MAX = 3
+    /** The longest bike-share trip alone, walks included (the planner's default is 1800). */
+    private const val BIKE_MAX_DIRECT_S = 3600
+    /** The longest walk and ride before or after a transit ride (the planner's default is 900). */
+    private const val BIKE_MAX_PREPOST_S = 1800
+    /** A bike-share trip leaving later than this after the search is not shown. */
+    internal const val BIKE_LATE_START_S = 1800L
+    /** How far past a trip's ends the systems are looked for: a station a short walk outside the
+     *  box between them still belongs to a system the trip can use. */
+    private const val GROUPS_PAD_M = 1000.0
+    private val ELECTRIC_PROPULSION = setOf("ELECTRIC", "ELECTRIC_ASSIST")
 
     // --- helpers ----------------------------------------------------------------------------------
 
@@ -748,7 +1675,7 @@ object Transitous {
         return url + (if ('?' in url) "&" else "?") + "language=" + lang
     }
 
-    private fun get(http: OkHttpClient, url: String): String? = runCatching {
+    private fun get(http: OkHttpClient, url: String): String? = if (off()) null else runCatching {
         http.newCall(Request.Builder().url(withLanguage(url)).header("User-Agent", UA).build()).execute().use { resp ->
             if (!resp.isSuccessful) null else resp.body?.string()
         }
@@ -757,14 +1684,10 @@ object Transitous {
     /** ISO-8601 UTC ("2026-07-13T20:26:00Z") to epoch seconds. */
     internal fun parseIso(iso: String): Long? = runCatching { java.time.Instant.parse(iso).epochSecond }.getOrNull()
 
-    /** Clock text in the STOP's timezone (falls back to the device zone): 12-hour like the
-     *  Google boards, or 24-hour when the device's clock setting says so ([ClockFormat],
-     *  issue #357). */
-    internal fun clockText(epochSec: Long, tz: String?): String {
-        val fmt = SimpleDateFormat(if (app.vela.core.data.ClockFormat.use24h) "HH:mm" else "h:mm a", Locale.US)
-        fmt.timeZone = tz?.let { runCatching { TimeZone.getTimeZone(it) }.getOrNull() } ?: TimeZone.getDefault()
-        return fmt.format(Date(epochSec * 1000))
-    }
+    /** Clock text in the STOP's timezone (falls back to the device zone), on the clock and in the
+     *  language the app uses ([ClockFormat], issue #357). */
+    internal fun clockText(epochSec: Long, tz: String?): String =
+        app.vela.core.data.ClockFormat.at(epochSec, tz?.let { runCatching { java.time.ZoneId.of(it) }.getOrNull() } ?: java.time.ZoneId.systemDefault())
 
     private fun modeOf(mode: String?): TransitMode = when (mode?.uppercase()) {
         "BUS", "COACH" -> TransitMode.BUS

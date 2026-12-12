@@ -86,16 +86,19 @@ internal fun SettingsHub(
             SettingsSection.PLACES to stringResource(R.string.settings_places),
             SettingsSection.NAVIGATION to stringResource(R.string.settings_navigation),
             SettingsSection.VOICE to stringResource(R.string.settings_voice),
+            SettingsSection.ANDROID_AUTO to stringResource(R.string.settings_android_auto),
             SettingsSection.SEARCH to stringResource(R.string.settings_search),
             SettingsSection.OFFLINE to stringResource(R.string.settings_offline),
             SettingsSection.SAVED_PLACES to stringResource(R.string.settings_saved_places),
             SettingsSection.PRIVACY to stringResource(R.string.settings_privacy),
             SettingsSection.PERFORMANCE to stringResource(R.string.settings_performance),
             SettingsSection.DIAGNOSTICS to stringResource(R.string.settings_diagnostics),
+            SettingsSection.BACKUP to stringResource(R.string.settings_backup_title),
             SettingsSection.ABOUT to stringResource(R.string.settings_about),
         )
         if (searchQuery.isNotBlank()) {
-            val matches = SEARCH_INDEX.map { (res, section) -> stringResource(res) to section }
+            val matches = settingsSearchIndex(app.vela.car.CarReadiness.enabled)
+                .map { (res, section) -> stringResource(res) to section }
                 .filter { it.first.contains(searchQuery.trim(), ignoreCase = true) }
                 .take(10)
             if (matches.isEmpty()) {
@@ -177,6 +180,15 @@ internal fun SettingsHub(
             modifier = rowModifier(SettingsSection.VOICE, first = false),
             onClick = { onOpen(SettingsSection.VOICE, null) },
         )
+        if (SettingsSection.ANDROID_AUTO.offered(app.vela.car.CarReadiness.enabled)) {
+            HubRow(
+                icon = SymOutlined.DirectionsCar,
+                title = stringResource(R.string.settings_android_auto),
+                subtitle = stringResource(R.string.settings_hub_android_auto_sub),
+                modifier = rowModifier(SettingsSection.ANDROID_AUTO, first = false),
+                onClick = { onOpen(SettingsSection.ANDROID_AUTO, null) },
+            )
+        }
         HubRow(
             icon = SymOutlined.Mic,
             title = stringResource(R.string.settings_search),
@@ -218,6 +230,14 @@ internal fun SettingsHub(
             subtitle = stringResource(R.string.settings_hub_diagnostics_sub),
             modifier = rowModifier(SettingsSection.DIAGNOSTICS, first = false),
             onClick = { onOpen(SettingsSection.DIAGNOSTICS, null) },
+        )
+        // Its own row (#972): someone moving to a new phone looks for it here, not under Diagnostics.
+        HubRow(
+            icon = SymOutlined.SwapVert,
+            title = stringResource(R.string.settings_backup_title),
+            subtitle = stringResource(R.string.settings_hub_backup_sub),
+            modifier = rowModifier(SettingsSection.BACKUP, first = false),
+            onClick = { onOpen(SettingsSection.BACKUP, null) },
         )
         HubRow(
             icon = SymOutlined.Info,
@@ -269,6 +289,14 @@ private fun HubRow(
     }
 }
 
+/** The search index without the pages that are not offered ([SettingsSection.offered]), nor the
+ *  "Include places opening soon" row while the `openSoon` dial hides it. */
+internal fun settingsSearchIndex(
+    carReadiness: Boolean,
+    openSoon: Boolean = app.vela.ui.OpenNowDefault.soonOffered(),
+): List<Pair<Int, SettingsSection>> =
+    SEARCH_INDEX.filter { it.second.offered(carReadiness) && (openSoon || it.first != R.string.settings_open_soon) }
+
 /**
  * The settings-search index: every user-facing row label, mapped to the spoke that hosts it.
  * A match opens the spoke (the hub-and-spoke replacement for the old measured scroll-to-Y).
@@ -308,8 +336,12 @@ private val SEARCH_INDEX: List<Pair<Int, SettingsSection>> = listOf(
     R.string.settings_transit_lines_metro to SettingsSection.MAP,
     R.string.settings_transit_lines_trains to SettingsSection.MAP,
     R.string.settings_parking_button to SettingsSection.MAP,
+    R.string.settings_auto_parking to SettingsSection.MAP,
+    R.string.settings_auto_parking_bt to SettingsSection.MAP,
+    R.string.settings_smooth_zoom to SettingsSection.MAP,
     R.string.settings_two_finger_tilt to SettingsSection.MAP,
     R.string.settings_keep_north_up to SettingsSection.MAP,
+    R.string.settings_turn_with_travel to SettingsSection.MAP,
     R.string.settings_start_view to SettingsSection.MAP,
     R.string.settings_start_view_drive to SettingsSection.MAP,
     R.string.settings_house_numbers to SettingsSection.MAP,
@@ -330,9 +362,11 @@ private val SEARCH_INDEX: List<Pair<Int, SettingsSection>> = listOf(
     R.string.settings_places_source_google to SettingsSection.PLACES,
     R.string.settings_places_source_both to SettingsSection.PLACES,
     R.string.settings_places_lookup to SettingsSection.PLACES,
+    R.string.settings_pin_lookup to SettingsSection.PLACES,
     R.string.settings_show_civic to SettingsSection.PLACES,
     R.string.settings_show_transit_stops to SettingsSection.PLACES,
     R.string.settings_poi_icon_size to SettingsSection.PLACES,
+    R.string.settings_place_names to SettingsSection.PLACES,
     R.string.settings_transit_stops_bus to SettingsSection.PLACES,
     R.string.settings_transit_stops_metro to SettingsSection.PLACES,
     R.string.settings_transit_stops_train to SettingsSection.PLACES,
@@ -342,6 +376,8 @@ private val SEARCH_INDEX: List<Pair<Int, SettingsSection>> = listOf(
     R.string.settings_reviews_on_tap to SettingsSection.PLACES,
     R.string.settings_nav_north_up to SettingsSection.NAVIGATION,
     R.string.settings_zoom_to_turn to SettingsSection.NAVIGATION,
+    R.string.settings_zoom_to_turn_yaw to SettingsSection.NAVIGATION,
+    R.string.settings_fused_position to SettingsSection.NAVIGATION,
     R.string.settings_zoom_to_turn_floor to SettingsSection.NAVIGATION,
     R.string.settings_road_numbers to SettingsSection.NAVIGATION,
     R.string.settings_puck_shape to SettingsSection.NAVIGATION,
@@ -354,19 +390,37 @@ private val SEARCH_INDEX: List<Pair<Int, SettingsSection>> = listOf(
     R.string.settings_hide_external_links to SettingsSection.PLACES,
     // Navigation
     R.string.settings_keep_screen_on to SettingsSection.NAVIGATION,
+    R.string.settings_lock_screen_nav to SettingsSection.NAVIGATION,
+    R.string.settings_wake_for_turns to SettingsSection.NAVIGATION,
     R.string.settings_route_picker to SettingsSection.NAVIGATION,
+    R.string.settings_toll_option to SettingsSection.NAVIGATION,
+    R.string.settings_toll_warning to SettingsSection.NAVIGATION,
     R.string.settings_turn_arrows to SettingsSection.NAVIGATION,
+    R.string.settings_turn_instruction_text to SettingsSection.NAVIGATION,
     R.string.settings_route_bar to SettingsSection.NAVIGATION,
+    R.string.settings_route_bar_hide_empty to SettingsSection.NAVIGATION,
     R.string.settings_route_trail to SettingsSection.NAVIGATION,
+    R.string.settings_route_line_width to SettingsSection.NAVIGATION,
     R.string.settings_turn_declutter to SettingsSection.PERFORMANCE,
     R.string.settings_category_chips to SettingsSection.MAP,
     R.string.settings_road_label to SettingsSection.NAVIGATION,
     R.string.settings_prefer_buttons to SettingsSection.NAVIGATION,
     R.string.settings_zoom_key_in to SettingsSection.NAVIGATION,
     R.string.settings_zoom_key_out to SettingsSection.NAVIGATION,
+    R.string.settings_map_key_pan_up to SettingsSection.NAVIGATION,
+    R.string.settings_map_key_pan_down to SettingsSection.NAVIGATION,
+    R.string.settings_map_key_pan_left to SettingsSection.NAVIGATION,
+    R.string.settings_map_key_pan_right to SettingsSection.NAVIGATION,
+    R.string.settings_map_key_rotate_ccw to SettingsSection.NAVIGATION,
+    R.string.settings_map_key_rotate_cw to SettingsSection.NAVIGATION,
+    R.string.settings_map_key_select to SettingsSection.NAVIGATION,
+    R.string.settings_map_keys_keypad to SettingsSection.NAVIGATION,
+    R.string.settings_map_keys_crosshair to SettingsSection.NAVIGATION,
     R.string.settings_pip_turn_card to SettingsSection.NAVIGATION,
     R.string.settings_region_updates to SettingsSection.OFFLINE,
     R.string.settings_faster_auto to SettingsSection.NAVIGATION,
+    R.string.settings_faster_auto_min to SettingsSection.NAVIGATION,
+    R.string.settings_faster_offer_smaller to SettingsSection.NAVIGATION,
     R.string.settings_pause_in_bar to SettingsSection.NAVIGATION,
     R.string.settings_traffic_lights to SettingsSection.NAVIGATION,
     R.string.settings_nav_tap_places to SettingsSection.NAVIGATION,
@@ -375,13 +429,19 @@ private val SEARCH_INDEX: List<Pair<Int, SettingsSection>> = listOf(
     R.string.settings_confirm_end_nav to SettingsSection.NAVIGATION,
     R.string.settings_speed_display to SettingsSection.NAVIGATION,
     R.string.settings_car_speed to SettingsSection.NAVIGATION,
+    R.string.settings_car_lanes to SettingsSection.NAVIGATION,
+    R.string.settings_car_route_bar to SettingsSection.NAVIGATION,
+    R.string.settings_speed_upcoming to SettingsSection.NAVIGATION,
     R.string.settings_speeding_alert to SettingsSection.NAVIGATION,
+    R.string.settings_limit_drop_alert to SettingsSection.NAVIGATION,
     R.string.settings_puck_size to SettingsSection.NAVIGATION,
     R.string.settings_puck_style to SettingsSection.NAVIGATION,
     R.string.settings_demo_drive to SettingsSection.DIAGNOSTICS,
+    R.string.settings_trip_auto_clear to SettingsSection.DIAGNOSTICS,
     R.string.settings_sim_location to SettingsSection.DIAGNOSTICS,
     R.string.settings_parking_history to SettingsSection.SAVED_PLACES,
     R.string.settings_saved_routes to SettingsSection.SAVED_PLACES,
+    R.string.settings_backup_title to SettingsSection.BACKUP,
     // Voice
     R.string.settings_spoken_directions to SettingsSection.VOICE,
     R.string.settings_spoken_road_names to SettingsSection.VOICE,
@@ -390,17 +450,25 @@ private val SEARCH_INDEX: List<Pair<Int, SettingsSection>> = listOf(
     R.string.settings_voice_library to SettingsSection.VOICE,
     R.string.settings_voice_advanced to SettingsSection.VOICE,
     R.string.settings_voice_test to SettingsSection.VOICE,
+    // Android Auto
+    R.string.settings_android_auto to SettingsSection.ANDROID_AUTO,
+    R.string.car_check_unknown_title to SettingsSection.ANDROID_AUTO,
+    R.string.car_phone_map_setting to SettingsSection.ANDROID_AUTO,
     // Search
     R.string.settings_voice_search_toggle to SettingsSection.SEARCH,
     R.string.settings_contacts_search to SettingsSection.SEARCH,
     R.string.settings_quick_chips to SettingsSection.SEARCH,
     R.string.settings_other_locations_auto to SettingsSection.SEARCH,
+    R.string.settings_open_now_default to SettingsSection.SEARCH,
+    R.string.settings_open_soon to SettingsSection.SEARCH,
+    R.string.settings_result_tap_zoom to SettingsSection.SEARCH,
     R.string.whatsnew_show_after_updates to SettingsSection.ABOUT,
     R.string.settings_asr_engines_title to SettingsSection.SEARCH,
     R.string.settings_voice_search_engine_title to SettingsSection.SEARCH,
     // Offline
     R.string.settings_offline to SettingsSection.OFFLINE,
     R.string.settings_offline_places_with_downloads to SettingsSection.OFFLINE,
+    R.string.settings_offline_route_strip to SettingsSection.OFFLINE,
     R.string.settings_clear_map_cache to SettingsSection.OFFLINE,
     R.string.settings_delete_offline_all to SettingsSection.OFFLINE,
     R.string.settings_offline_map_area to SettingsSection.OFFLINE,
@@ -435,6 +503,7 @@ private val SEARCH_INDEX: List<Pair<Int, SettingsSection>> = listOf(
     R.string.settings_save_trips to SettingsSection.DIAGNOSTICS,
     R.string.settings_building_debug to SettingsSection.DIAGNOSTICS,
     R.string.settings_nav_trace to SettingsSection.DIAGNOSTICS,
+    R.string.settings_gyro_turn to SettingsSection.DIAGNOSTICS,
     R.string.settings_places_source to SettingsSection.PLACES,
     R.string.settings_cameras_group to SettingsSection.NAVIGATION,
     R.string.voice_capture_examples_title to SettingsSection.SEARCH,
@@ -444,4 +513,5 @@ private val SEARCH_INDEX: List<Pair<Int, SettingsSection>> = listOf(
     R.string.settings_update_auto to SettingsSection.ABOUT,
     R.string.settings_update_channel to SettingsSection.ABOUT,
     R.string.settings_update_check_now to SettingsSection.ABOUT,
+    R.string.keep_updating_title to SettingsSection.ABOUT,
 )

@@ -1,6 +1,6 @@
 # Languages and translating
 
-Vela's interface is offered in 19 languages. Translations are done by the community on
+Vela's interface is offered in 22 languages. Translations are done by the community on
 Weblate:
 
 **<https://hosted.weblate.org/engage/vela-maps/>**
@@ -27,25 +27,37 @@ are separate systems, so support differs by language.
 | Hungarian | `hu` | yes | yes | yes | yes |
 | Romanian | `ro` | in progress | yes | yes | yes |
 | Estonian | `et` | in progress | English | system voice | yes |
+| Maltese | `mt` | in progress | English | system voice | yes |
 | Chinese (Simplified) | `zh` | yes | yes | yes (Mandarin) | yes |
 | Chinese (Traditional) | `zh-TW` | yes | yes | yes (the Mandarin voice) | yes |
 | Japanese | `ja` | yes | yes | system voice | yes |
+| Thai | `th` | yes | yes | system voice | yes |
 | Hebrew | `he` | yes | yes | system voice | yes |
+| Persian | `fa` | yes | yes | yes (Ganji Adabi) | yes |
 
 - **App text** means the language has its own string file. A string nobody has translated yet
   shows in English. Categories, hours and open or closed lines from Google arrive in the app
-  language too. Place names, street names and reviews are data and are never translated.
+  language too, except Thai, Persian, Estonian and Maltese, which get them in English. Place
+  names, street names and reviews are data and are never translated.
 - **Spoken directions** are built from grammar templates per language (`NavStrings` in
   `:core`), so cases and word order are right.
 - **Vela voice** is the downloadable neural voice (Piper). There is no Piper voice for
-  Japanese, Hebrew or Estonian, so those use the phone's own text-to-speech in that language.
-  If the phone has none, navigation stays silent and a hint points at the voice settings.
+  Japanese, Thai, Hebrew, Estonian or Maltese, so those use the phone's own text-to-speech in
+  that language. If the phone has none, navigation stays silent and a hint points at the voice
+  settings.
 - **Dictation** runs on the phone. The default model is multilingual Whisper, set to the app
   language: tiny for English, base for any other language, with small as a bigger option.
   Settings > Search offers SenseVoice (English, Chinese, Japanese, Korean, Cantonese) and
   Moonshine (English only) as alternatives.
 
 The language setting is in Settings > Appearance. "Follow system language" is on by default.
+"Directions language", beside it, can show and speak the turns in another of these languages than
+the menus.
+
+Weblate also holds translations started in other languages, Turkish, Slovenian, Slovak,
+Indonesian, Greek and Arabic among them. They ship in the app and show when the phone's own
+language is one of them and "Follow system language" is on. They are not in the picker yet,
+and their spoken directions are in English.
 
 Hungarian was contributed by Zsolt Laszlo Kaiser, Brazilian Portuguese by Netocon, and
 Estonian was started by Priit Jõerüüt.
@@ -79,7 +91,6 @@ pull request. The English original is `app/src/main/res/values/strings.xml`.
 - **Plurals need your language's categories.** Russian, Ukrainian and Polish need `one`,
   `few`, `many`, `other`; Hebrew `one`, `two`, `many`, `other`; Chinese and Japanese only
   `other`. Weblate shows the right set.
-- **No em dashes.** Use a comma or a colon, or rephrase. A numeric range is the one exception.
 - **Escape apostrophes** as `\'` when editing the file by hand. On Weblate, type a plain one.
 - **Never translate data:** place names, street names, reviews.
 - **Keep it short.** These strings sit on chips, rows and buttons.
@@ -105,12 +116,17 @@ the hours itself, which the status coloring reads.
 1. `values-<code>/strings.xml`, translated from the English file.
 2. `AppLocale.SUPPORTED` and its name map (`app/ui/AppLocale.kt`). This puts the language in
    the picker and everywhere the app language flows.
-3. A `NavStrings` table in `core/i18n/`.
+3. A `NavStrings` table in `core/i18n/`. It implements the interface itself, never by
+   delegating to `EnNavStrings`, whose lines would be spoken in English. Most interface defaults
+   leave a line out or build it from the table's own phrases; the ones written in English
+   (`rerouting`, `fasterRouteAvailable`, `stopsNotIncluded`, `leftYourRoute`,
+   `destinationAhead`, and `lightThen` once `passLights` has words) need the table's own.
 4. The open and closed keyword table, and the transit category words.
 5. The other word tables in the list above.
 6. A Piper voice in `PiperCatalog`, if one exists.
 
-`QueryIntentTest`, `PlaceStatusTest` and `SpokenRoadNamesTest` each hold a list of languages.
+`QueryIntentTest`, `PlaceStatusTest`, `SpokenRoadNamesTest` and `NavStringsTest` (no table says
+an English line) each hold a list of languages.
 Add the new code to each and run `./gradlew :core:test`.
 
 ## The Weblate component (maintainers)
@@ -133,7 +149,7 @@ and remove keys.
 `weblate-automerge.yml` merges such a pull request after CI passes, when
 `scripts/weblate-automerge-check.py` finds that it comes from Weblate's account and fork,
 touches only `values-<lang>/strings.xml`, uses only keys that exist in English, keeps every
-placeholder, and adds no web address, link or em dash. The repository variable
+placeholder, and adds no web address or link. The repository variable
 `WEBLATE_AUTOMERGE=off` switches it off. It cannot judge what a translation says.
 
 New strings go into the English file only, in the same commit as the feature.

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
@@ -38,6 +39,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -48,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.vela.R
 import app.vela.core.data.tiles.MapStyle
+import app.vela.ui.BikeShareLayer
 import app.vela.ui.Buildings3d
 import app.vela.ui.GoogleFree
 import app.vela.ui.MapLook
@@ -78,11 +82,14 @@ internal fun BoxScope.LayersCorner(vm: MapViewModel, landscapeChrome: Boolean, d
     var open by remember { mutableStateOf(false) }
     // The button takes the accent while something beyond the default map is on. 3D buildings are
     // on by default, so they do not count.
-    val anyLayerOn = SatelliteLayer.on.value || Traffic.on.value || TransitLayer.on.value || Topography.on.value
+    val anyLayerOn = SatelliteLayer.on.value || Traffic.on.value || TransitLayer.on.value || BikeShareLayer.on.value || Topography.on.value
     Box(
         modifier = Modifier
             .align(Alignment.TopEnd)
             .statusBarsPadding()
+            // Beside a navigation bar on the side (landscape on Android 8 head units and older
+            // phones), the button sat half under it; the other map buttons already keep clear.
+            .navigationBarsPadding()
             // One-line landscape chrome: the chips sit beside the bar, so the button rises a
             // whole row (matches the compass margin in VelaMapView). 23 dp from the end puts
             // this 42 dp button's center on the line the other map buttons share (#778).
@@ -114,6 +121,8 @@ internal fun BoxScope.LayersCorner(vm: MapViewModel, landscapeChrome: Boolean, d
 
 /** Tiles per row. Four keeps the panel inside a 4a-sized portrait screen under the button. */
 private const val COLUMNS = 4
+/** A grayed tile's opacity, Material's disabled content alpha. */
+private const val DISABLED_ALPHA = 0.38f
 private val TILE_W = 68.dp
 private val PICTURE_H = 48.dp
 private val TILE_GAP = 6.dp
@@ -125,52 +134,77 @@ private class Tile(
     val on: Boolean,
     val onClick: () -> Unit,
     val focus: FocusRequester? = null,
+    /** False: grayed, not a focus stop, and a tap does nothing. */
+    val enabled: Boolean = true,
     val picture: @Composable (on: Boolean) -> Unit,
 )
+
+/** The map type tiles: the five looks and satellite, one chosen. Picking a look while satellite is
+ *  on turns satellite off, which is what choosing a map type means; the satellite tile itself
+ *  toggles, so a second press returns to the look. [onSatellite] is the view model's
+ *  `onSatelliteToggled`. */
+@Composable
+private fun mapTypeTiles(firstTile: FocusRequester?, onSatellite: () -> Unit): List<Tile> {
+    val ctx = LocalContext.current
+    val satellite = SatelliteLayer.on.value
+    val look = MapLook.style.value
+    return MapStyle.entries.mapIndexed { i, s ->
+        Tile(
+            label = stringResource(lookLabel(s)),
+            on = !satellite && look == s,
+            focus = firstTile.takeIf { i == 0 },
+            onClick = {
+                if (look != s) MapLook.set(ctx, s)
+                if (satellite) {
+                    SatelliteLayer.set(ctx, false)
+                    onSatellite()
+                }
+            },
+        ) { LookSwatch(s) }
+    } + Tile(
+        label = stringResource(R.string.map_layers_satellite),
+        on = satellite,
+        onClick = {
+            SatelliteLayer.set(ctx, !satellite)
+            onSatellite()
+        },
+    ) { SatelliteSwatch() }
+}
+
+@Composable
+private fun trafficTile(): Tile {
+    val ctx = LocalContext.current
+    return Tile(stringResource(R.string.map_layers_traffic), Traffic.on.value, { Traffic.set(ctx, !Traffic.on.value) }) {
+        GlyphDisc(Sym.Traffic, it)
+    }
+}
+
+/** The step list's Drive options (issue #1121, `ui/nav/DriveOptions.kt`): the panel's map type and
+ *  traffic tiles. Transit, bike share, terrain, 3D buildings, place icons, Driving mode and Measure
+ *  mean nothing in a drive and are left out. */
+@Composable
+internal fun DriveLayerTiles(onSatellite: () -> Unit) {
+    TileRows(mapTypeTiles(null, onSatellite) + trafficTile())
+}
 
 @Composable
 private fun LayersPanel(vm: MapViewModel, onClose: () -> Unit) {
     val ctx = LocalContext.current
     val firstTile = rememberDpadAutoFocus()
-    val satellite = SatelliteLayer.on.value
-    val look = MapLook.style.value
-    val placesSource = MapPoiPrefs.placesSource.value
+    val googleFree = GoogleFree.on.value
+    val placesSource = MapPoiPrefs.effectiveSource
     Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
-        // Map type is one choice: a look, or satellite over it. Picking a look while satellite is
-        // on turns satellite off, which is what choosing a map type means; the satellite tile
-        // itself toggles, so a second press returns to the look.
         GroupTitle(stringResource(R.string.map_layers_type))
-        TileRows(
-            MapStyle.entries.mapIndexed { i, s ->
-                Tile(
-                    label = stringResource(lookLabel(s)),
-                    on = !satellite && look == s,
-                    focus = firstTile.takeIf { i == 0 },
-                    onClick = {
-                        if (look != s) MapLook.set(ctx, s)
-                        if (satellite) {
-                            SatelliteLayer.set(ctx, false)
-                            vm.onSatelliteToggled()
-                        }
-                    },
-                ) { LookSwatch(s) }
-            } + Tile(
-                label = stringResource(R.string.map_layers_satellite),
-                on = satellite,
-                onClick = {
-                    SatelliteLayer.set(ctx, !satellite)
-                    vm.onSatelliteToggled()
-                },
-            ) { SatelliteSwatch() },
-        )
+        TileRows(mapTypeTiles(firstTile, vm::onSatelliteToggled))
         GroupTitle(stringResource(R.string.map_layers_details))
         TileRows(
             listOf(
-                Tile(stringResource(R.string.map_layers_traffic), Traffic.on.value, { Traffic.set(ctx, !Traffic.on.value) }) {
-                    GlyphDisc(Sym.Traffic, it)
-                },
+                trafficTile(),
                 Tile(stringResource(R.string.map_layers_transit), TransitLayer.on.value, { TransitLayer.set(ctx, !TransitLayer.on.value) }) {
                     GlyphDisc(Sym.Train, it)
+                },
+                Tile(stringResource(R.string.map_layers_bike_share), BikeShareLayer.on.value, { BikeShareLayer.set(ctx, !BikeShareLayer.on.value) }) {
+                    GlyphDisc(Sym.DirectionsBike, it)
                 },
                 Tile(stringResource(R.string.map_layers_terrain), Topography.on.value, { Topography.set(ctx, !Topography.on.value) }) {
                     GlyphDisc(Sym.Terrain, it)
@@ -183,7 +217,8 @@ private fun LayersPanel(vm: MapViewModel, onClose: () -> Unit) {
         // Where the map's places come from, and the Google-free switch, one tap from the map
         // (issue #626): the same holders Settings > Places and Privacy flip. The places choice only
         // changes the map's pins; search still asks Google unless Google-free is on, which is why
-        // that switch sits here too.
+        // that switch sits here too. Google-free shows Vela data chosen and grays the other two,
+        // and the stored pick stays for when Google is back (issue #1108).
         GroupTitle(stringResource(R.string.map_layers_places_title))
         TileRows(
             listOf(
@@ -191,14 +226,29 @@ private fun LayersPanel(vm: MapViewModel, onClose: () -> Unit) {
                 Triple(MapPoiPrefs.SOURCE_GOOGLE, R.string.settings_places_source_google, Sym.Language),
                 Triple(MapPoiPrefs.SOURCE_BOTH, R.string.settings_places_source_both, Sym.Merge),
             ).map { (id, label, glyph) ->
-                Tile(stringResource(label), placesSource == id, { MapPoiPrefs.setPlacesSource(ctx, id) }) { GlyphDisc(glyph, it) }
+                Tile(
+                    stringResource(label),
+                    placesSource == id,
+                    { if (!googleFree) MapPoiPrefs.setPlacesSource(ctx, id) },
+                    enabled = !googleFree || id == MapPoiPrefs.SOURCE_OPEN,
+                ) { GlyphDisc(glyph, it) }
             },
         )
+        if (googleFree) {
+            Text(
+                stringResource(R.string.settings_places_source_no_google),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.width(TILE_W * COLUMNS + TILE_GAP * (COLUMNS - 1)).padding(start = 4.dp, top = 2.dp),
+            )
+        }
         Spacer(Modifier.height(4.dp))
         SwitchRow(stringResource(R.string.settings_google_free), GoogleFree.on.value) { GoogleFree.set(ctx, it) }
         // Driving mode (issue #727): the map alone in the drive's layout, from the map's own
         // panel. Its bar's X comes back to this button.
         ActionRow(stringResource(R.string.driving_mode), Sym.DirectionsCar) { onClose(); vm.enterDrivingMode() }
+        // The ruler (issue #910): tap points, read the distance, nothing kept.
+        ActionRow(stringResource(R.string.measure_distance), Sym.Straighten) { onClose(); vm.startMeasure() }
     }
 }
 
@@ -220,7 +270,7 @@ private fun ActionRow(text: String, icon: ImageVector, onClick: () -> Unit) {
     }
 }
 
-private fun lookLabel(look: MapStyle): Int = when (look) {
+internal fun lookLabel(look: MapStyle): Int = when (look) {
     MapStyle.LIBERTY -> R.string.settings_map_look_liberty
     MapStyle.BRIGHT -> R.string.settings_map_look_bright
     MapStyle.POSITRON -> R.string.settings_map_look_positron
@@ -265,7 +315,8 @@ private fun LayerTile(tile: Tile) {
             .then(if (tile.focus != null) Modifier.focusRequester(tile.focus) else Modifier)
             .dpadHighlight(shape)
             .clip(shape)
-            .dpadClickable(onClick = tile.onClick)
+            .dpadClickable(enabled = tile.enabled, onClick = tile.onClick)
+            .graphicsLayer { alpha = if (tile.enabled) 1f else DISABLED_ALPHA; compositingStrategy = CompositingStrategy.ModulateAlpha }
             .padding(4.dp),
     ) {
         Box(
@@ -288,9 +339,10 @@ private fun LayerTile(tile: Tile) {
 }
 
 /** The one row that stays a switch: a privacy mode, not a thing drawn on the map. The row is the
- *  single focus stop and tap target; the switch only shows the state. */
+ *  single focus stop and tap target; the switch only shows the state. The step list's Drive
+ *  options use it for "Remember for next time". */
 @Composable
-private fun SwitchRow(text: String, checked: Boolean, onToggle: (Boolean) -> Unit) {
+internal fun SwitchRow(text: String, checked: Boolean, onToggle: (Boolean) -> Unit) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier

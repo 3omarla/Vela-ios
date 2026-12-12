@@ -85,6 +85,28 @@ data class Place(
     val popularTimes: PopularTimes? = null, // Google's "popular times" histogram
     val similarPlaces: List<SimilarPlace> = emptyList(), // "People also search for"
     val distanceMeters: Double? = null, // filled when searched relative to a point
+    /** Seconds a stop here adds to the trip, set on an along-route result once the open router
+     *  has priced it ([app.vela.core.data.AlongRouteDetour]). Null on every other place. */
+    val detourSeconds: Int? = null,
+    /** A bike-share station's live counts (SPEC 8, Bike-share stations). Never saved: a count
+     *  read back from a saved place would be stale, and the stored format stays as it was. */
+    @kotlinx.serialization.Transient
+    val bikeShare: BikeShareStatus? = null,
+    /** Where the address a dropped point was looked up to stands, when that is off the point
+     *  (the house the address lookup matched). The arrival's side is read from it when the
+     *  point itself is on the road (`NavEngine.withArrivalSide`). Never saved. */
+    @kotlinx.serialization.Transient
+    val addressAt: LatLng? = null,
+)
+
+/** A bike-share station's counts as the service gave them at [atMs] (wall clock, ms). [docks] is
+ *  null when the feed gives no free-dock count. */
+data class BikeShareStatus(
+    val bikes: Int,
+    val docks: Int?,
+    val renting: Boolean,
+    val returning: Boolean,
+    val atMs: Long,
 )
 
 /** A "People also search for" entry — a related place, enough to show a card and open it. */
@@ -137,11 +159,15 @@ data class PlaceDetails(
      *  reply had none: the thumbnail above the card reads it (`Place.svPanoId`). */
     val svPanoId: String? = null,
     val svYawDeg: Double? = null,
+    /** The place's category and a closure Google marked: a map label's first reply may lack both. */
+    val category: String? = null,
+    val temporarilyClosed: Boolean = false,
 ) {
     val isEmpty: Boolean get() = popularTimes == null && editorialSummary == null && ownerDescription == null &&
         rating == null && reviewCount == null && hours.isEmpty() && address == null && phone == null &&
         website == null && statusText == null && openNow == null && priceText == null && priceLevel == null &&
-        about.isEmpty() && featuredReview == null && updates.isEmpty() && svPanoId == null
+        about.isEmpty() && featuredReview == null && updates.isEmpty() && svPanoId == null &&
+        category == null && !temporarilyClosed
 }
 
 /** One business post: its text, when it was posted, an optional link and photo. */
@@ -215,20 +241,76 @@ data class SearchResult(
     val strippedFocus: Boolean = false,
     /** That focused place, before the related branches were added and the list ranked. */
     val focus: Place? = null,
+    /** The query as Google read it, when that is not what was typed ("nepture oyster" read as
+     *  "neptune oyster"). Google's site searches it again when the reply holds no place. */
+    val corrected: String? = null,
+    /** The list keeps Google's order (a name, `SearchKind.keepsGoogleOrder`); false when it is
+     *  ranked nearest first, or not Google's. */
+    val nameOrder: Boolean = false,
 )
 
 private val STREET_LINE = Regex("""^\d+[A-Za-z]?\s+\S""")
+
+/** Whether [address]'s first part carries a number: "314 F St, Davis" does, "Davis, CA 95616" not. */
+internal fun hasStreetLine(address: String): Boolean = address.substringBefore(',').any { it.isDigit() }
+
+private val HOUSE_NUMBER = Regex("""^\d+[A-Za-z]?$|^\d+[-/]\d+[A-Za-z]?$""")
+private val ORDINAL = Regex("""^\d+(st|nd|rd|th)$""", RegexOption.IGNORE_CASE)
+
+/** The last part of a US or Canadian address: a two-letter state or province code, then the
+ *  ZIP or postal code when there is one ("CA", "CA 95616", "ON M5V 2T6"). */
+private val COUNTRY_TAILS = setOf("usa", "us", "united states", "canada")
+
+private val NA_REGION = Regex("""^[A-Z]{2}( \d{5}(-\d{4})?| [A-Z]\d[A-Z] ?\d[A-Z]\d)?$""")
+
+/**
+ * Whether [address]'s first part has a house number: a plain number among its words ("1004 24th
+ * St", "Hauptstraße 5", "12-14 King St"), never an ordinal ("24th St", "1st Ave"). In a US or
+ * Canadian address (its last part [NA_REGION]) the house number starts the street line, so a
+ * number later in it is the road's ("Highway 9, Davis, CA", "California 113, Davis, CA": Google's
+ * suggestions name a place on a state route that way). A numbered street is not an address: the
+ * street the on-device index gives when it knows no house there ("East 8th Street, Davis, CA") has
+ * digits and no number.
+ */
+fun hasHouseNumber(address: String?): Boolean {
+    val parts = address?.split(',')?.map { it.trim() }.orEmpty()
+        .let { if (it.size > 2 && it.last().lowercase() in COUNTRY_TAILS) it.dropLast(1) else it }
+    val words = parts.firstOrNull().orEmpty().split(' ', '\t', '#').filter { it.isNotEmpty() }
+    fun house(w: String) = HOUSE_NUMBER.matches(w) && !ORDINAL.matches(w)
+    return if (parts.size > 1 && NA_REGION.matches(parts.last())) words.firstOrNull()?.let(::house) == true
+    else words.any(::house)
+}
+
+/**
+ * The address a place picked from a contact shows: the one saved in the contact, on one line,
+ * which is the person's own and full. A contact that holds only a street line takes the town from
+ * [geocoded] (the geocoder's answer for it), and one with no address the geocoder's. The geocoder
+ * gave a house only its town and ZIP, so it used to be all the sheet showed.
+ */
+fun contactAddressLine(saved: String, geocoded: String?): String? {
+    val own = saved.lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(", ").replace(Regex("""\s+"""), " ").trim()
+    val g = geocoded?.trim()?.ifBlank { null }
+    return when {
+        own.isEmpty() -> g
+        own.contains(',') || g == null -> own
+        hasHouseNumber(g) -> g
+        g.contains(own, ignoreCase = true) -> g
+        else -> "$own, $g"
+    }
+}
 
 /**
  * The address to show and copy. A place found by its typed address is NAMED by the street line
  * ("1451 W Covell Blvd") and its address field holds only the rest ("Davis, CA 95616"), so the
  * address row read, and copied, as a town and a ZIP code. When the name is a street line that the
- * address does not already start with, and the place is not a business, the two are joined.
+ * address does not already start with, the two are joined. A listing keeps its own address when
+ * that has a street line; a house Google files under a category does not, and is joined too.
  */
 fun Place.fullAddress(): String? {
     val a = address?.trim()?.ifBlank { null } ?: return null
     val n = name.trim()
-    if (category != null || rating != null || id.startsWith("shape:") || !STREET_LINE.containsMatchIn(n)) return a
+    if (id.startsWith("shape:") || !STREET_LINE.containsMatchIn(n)) return a
+    if ((category != null || rating != null) && hasStreetLine(a)) return a
     val house = n.substringBefore(' ')
     if (a.startsWith(house, ignoreCase = true) || a.contains(n, ignoreCase = true)) return a
     return "$n, $a"

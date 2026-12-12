@@ -2,8 +2,11 @@ package app.vela.ui
 
 import android.content.Context
 import android.content.res.Configuration
+import android.content.res.Resources
+import android.os.LocaleList
 import androidx.compose.runtime.mutableStateOf
 import app.vela.core.i18n.NavStringsRegistry
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.Locale
 
 /**
@@ -21,6 +24,11 @@ object AppLocale {
     /** "" = follow the system; otherwise a language code ("en", "fr", "de", …). */
     val language = mutableStateOf("")
 
+    /** The locale the screen's own strings are in, set by MainActivity each time it is created. A
+     *  language picked for Vela in the system settings changes it and not [effective]. Null before
+     *  the first screen. */
+    val shown = mutableStateOf<Locale?>(null)
+
     /** The directions language: "" = the same as the app; otherwise a code from [SUPPORTED].
      *  It drives the generated nav text and the voice, so the menus can stay in one language
      *  while turns are shown and spoken in another (issue 701). */
@@ -32,13 +40,13 @@ object AppLocale {
     // "he" is the modern Hebrew code the picker + NavStrings use; the Android RESOURCES live in the
     // legacy-qualifier folder res/values-iw (AAPT's Hebrew qualifier), and the platform maps a "he"
     // locale onto values-iw, so the two agree. (Same legacy-pair handling as id/in, yi/ji.)
-    val SUPPORTED = listOf("en", "fr", "de", "es", "it", "pt", "pt-BR", "nl", "ru", "pl", "sv", "uk", "hu", "ro", "et", "zh", "zh-TW", "ja", "he")
+    val SUPPORTED = listOf("en", "fr", "de", "es", "it", "pt", "pt-BR", "nl", "ru", "pl", "sv", "uk", "hu", "ro", "et", "mt", "zh", "zh-TW", "ja", "th", "he", "fa")
 
     private val ENDONYMS = mapOf(
         "en" to "English", "fr" to "Français", "de" to "Deutsch", "es" to "Español",
         "it" to "Italiano", "pt" to "Português (Portugal)", "pt-BR" to "Português (Brasil)", "nl" to "Nederlands", "ru" to "Русский",
-        "pl" to "Polski", "sv" to "Svenska", "uk" to "Українська", "hu" to "Magyar", "ro" to "Română", "et" to "Eesti",
-        "zh" to "简体中文", "zh-TW" to "繁體中文（台灣）", "ja" to "日本語", "he" to "עברית",
+        "pl" to "Polski", "sv" to "Svenska", "uk" to "Українська", "hu" to "Magyar", "ro" to "Română", "et" to "Eesti", "mt" to "Malti",
+        "zh" to "简体中文", "zh-TW" to "繁體中文（台灣）", "ja" to "日本語", "th" to "ไทย", "he" to "עברית", "fa" to "فارسی",
     )
 
     /** The language's own name (endonym) — what a speaker of it expects to see in a language list. */
@@ -68,14 +76,46 @@ object AppLocale {
      *  resources). Null until an Activity registers it. */
     var onLocaleChanged: (() -> Unit)? = null
 
+    /** The Application's base context as Android made it, before [wrap]: [appResources] is rebuilt
+     *  from it on a language change. */
+    @Volatile private var appBase: Context? = null
+
+    /** The resources all text outside the screen reads: the Application's (`VelaApp.getResources`),
+     *  and with it every holder made with the application context, the services' notifications
+     *  (their own context is in the phone's language) and the car screens' text ([app.vela.car.appString]).
+     *  A language change replaces the object, so that text follows at once. The language lives in
+     *  the resources' override configuration: Android rebuilds resources from it after a rotation,
+     *  a theme overlay or a system language change, and an in-place `updateConfiguration` would be
+     *  undone then. Null before the Application attaches. */
+    @Volatile var appResources: Resources? = null
+        private set
+
+    /** Counts language changes, so the car screen redraws in the new one. */
+    val changes = MutableStateFlow(0)
+
+    /** [wrap] for the Application, from `VelaApp.attachBaseContext`. */
+    fun attachApp(base: Context): Context {
+        appBase = base
+        return wrapApp(base)
+    }
+
+    private fun wrapApp(base: Context): Context =
+        wrap(base, AdaptiveDensity.override(base)).also { appResources = it.resources }
+
     fun set(context: Context, langCode: String) {
         val changed = langCode != language.value
         language.value = langCode
         prefs(context).edit().putString(KEY, langCode).apply()
+        // The application's text first. It also sets the JVM default locale, which [apply] reads
+        // when following the system.
+        if (changed) appBase?.let { wrapApp(it) }
         apply()
         // Re-create the Activity so `stringResource`/`getString` re-resolve in the new language
         // (the nav voice already switched via apply()); no-op when nothing actually changed.
-        if (changed) onLocaleChanged?.invoke()
+        if (changed) {
+            changes.value++
+            onLocaleChanged?.invoke()
+        }
     }
 
     /** Set the directions language ("" = the same as the app). Only the nav text and the voice
@@ -96,35 +136,65 @@ object AppLocale {
     fun effective(): Locale = language.value.takeIf { it.isNotBlank() }
         ?.let { Locale.forLanguageTag(it) } ?: Locale.getDefault()
 
-    /** The device's own locale, captured on the first [wrap] BEFORE any override touches the JVM
-     *  default - the value to restore when the user goes back to following the system. */
-    private var systemDefault: Locale? = null
+    /** The locale a calendar is drawn in (issue #934): the app language for month and day names,
+     *  the device's region for the first day of the week. A picked language has no region, and a
+     *  calendar in it alone takes the language's home region ("en" is the US, Sunday first). */
+    fun calendarLocale(): Locale {
+        val device = Resources.getSystem().configuration.locales.get(0) ?: return effective()
+        return calendarLocale(language.value, device)
+    }
 
-    /** Wrap a base [Context] with the chosen language so `stringResource`/`getString` resolve to it.
+    /** [calendarLocale] for a language pref and a device locale. Following the system, the device
+     *  locale as it is. Otherwise the language gets the device's region; a language that names its
+     *  own region (pt-BR, zh-TW) keeps it for the names and takes the device's as `rg`. The device's
+     *  `fw` (Android 14's first day of week) and `rg` keywords come along. */
+    internal fun calendarLocale(appLanguage: String, device: Locale): Locale {
+        if (appLanguage.isBlank()) return device
+        val app = Locale.forLanguageTag(appLanguage)
+        val b = Locale.Builder().setLocale(app)
+        val region = device.country
+        if (app.country.isEmpty()) runCatching { b.setRegion(region) }
+        else if (region.isNotEmpty() && region != app.country) {
+            runCatching { b.setUnicodeLocaleKeyword("rg", region.lowercase(Locale.ROOT) + "zzzz") }
+        }
+        for (key in CALENDAR_KEYS) {
+            val value = device.getUnicodeLocaleType(key) ?: continue
+            runCatching { b.setUnicodeLocaleKeyword(key, value) }
+        }
+        return b.build()
+    }
+
+    /** Device keywords that decide a calendar's week: first day, and region override. Not `nu`:
+     *  the device language's digits do not belong in another language's calendar. */
+    private val CALENDAR_KEYS = listOf("fw", "rg")
+
+    /** Wrap a base [Context] with the chosen language so `stringResource`/`getString` resolve to it,
+     *  and with [density] ([AdaptiveDensity.override]) when there is one. Both go into one override
+     *  that sets only those fields: a context made from another configuration context drops the
+     *  first one's override, and a full copy of the configuration would freeze the rest of it
+     *  (window size, orientation, font scale) as it was when the Activity was created.
      *  Reads the pref directly (it runs from `attachBaseContext`, before [init]). When FOLLOWING the
-     *  system it also RESTORES `Locale.getDefault()`: `setDefault` is process-global and survived the
-     *  activity re-create, so after switching Russian back to English the parking-history dates kept
-     *  printing Russian months and the place scrape kept fetching hl=ru until the process died
-     *  (user 2026-07-10). */
-    fun wrap(base: Context): Context {
-        if (systemDefault == null) systemDefault = Locale.getDefault()
+     *  system it also RESTORES the default locale list to the one Android gives [base]: `setDefault`
+     *  is process-global and outlives the activity re-create, so dates and the scrape's `hl` would
+     *  stay in the previous language. [base] is read each time rather than a copy kept from launch,
+     *  so a phone language changed while Vela runs is the one restored. */
+    fun wrap(base: Context, density: Configuration? = null): Context {
         val lang = prefs(base).getString(KEY, "").orEmpty()
+        val delta = if (density != null) Configuration(density) else Configuration()
         if (lang.isBlank()) {
-            systemDefault?.let { if (Locale.getDefault() != it) Locale.setDefault(it) }
+            val device = base.resources.configuration.locales
+            if (!device.isEmpty && Locale.getDefault() != device.get(0)) LocaleList.setDefault(device)
             syncAcceptLanguage()
-            return base
+            return if (density != null) base.createConfigurationContext(delta) else base
         }
         val locale = Locale.forLanguageTag(lang) // handles hyphenated tags like zh-TW
         Locale.setDefault(locale)
         syncAcceptLanguage()
-        val config = Configuration(base.resources.configuration)
-        config.setLocale(locale)
-        // Force the RTL/LTR direction from the chosen locale. setLocale only auto-updates
-        // layoutDirection when the config's direction wasn't already set, but AdaptiveDensity.wrap
-        // runs first and hands over a config with an explicit (LTR) direction, so Hebrew never
-        // flipped the layout without this (found + fixed in the vela-dpad fork).
-        config.setLayoutDirection(locale)
-        return base.createConfigurationContext(config)
+        delta.setLocale(locale)
+        // The RTL/LTR direction from the chosen locale, so Hebrew and Persian flip the layout.
+        // MainActivity also provides the same direction to Compose.
+        delta.setLayoutDirection(locale)
+        return base.createConfigurationContext(delta)
     }
 
     /** Native Google requests name the same languages the WebViews do: both read the default locale

@@ -47,10 +47,10 @@ nothing to sign in to. It looks like Google Maps on purpose.
 | --- | --- |
 | Pan, zoom, browse the map | **Nothing.** Tiles from OpenFreeMap, streets and labels from OpenStreetMap |
 | The places drawn on the map | **Nothing, where Vela has place data.** Open data baked in this repo: Overture Maps and AllThePlaces, positioned with OpenStreetMap. Where Vela has none for the area on screen, Google's places are drawn and Google is sent that area |
-| Drop a pin, tap a house number | **Nothing.** OpenStreetMap's Nominatim names the spot |
+| Drop a pin, tap a house number | **That one point, anonymously.** Google names the spot, as its own dropped-pin card does. Without Google, OpenStreetMap's Nominatim does |
 | Read a departure board | **Nothing, for the stops Vela draws from open transit data:** the board comes from Transitous. Where Transitous has no coverage, Vela falls back to the stop's Google page |
 | Ask for directions | **Where the trip starts and ends, anonymously.** A driving route is Google's own, so it knows about traffic and closed roads. The turn-by-turn instructions are put on it from OpenStreetMap, by the open OSRM and Valhalla routers, which are sent the same trip. While you drive, Google is asked again when you leave the route and every couple of minutes for traffic; Settings → Navigation turns the second off. Walking and cycling routes come from the open routers (for a walk Google is asked once, and its route used only when it is much shorter). Offline, the route is computed on the phone |
-| Type a search | **Your text, anonymously**, like a logged-out browser. Typing sends Google's own autocomplete each time you pause; submitting sends a Google search. Text that starts with a house number also goes to the open Photon geocoder |
+| Type a search | **Your text, anonymously**, like a logged-out browser. Typing sends Google's own autocomplete each time you pause, and a house address it does not place near the map is also searched; submitting sends a Google search. Text that starts with a house number also goes to the open Photon geocoder |
 | Tap a place | **An anonymous lookup of that place**, with no account and no app key, for its hours, reviews and photos. Settings → Places can stop the lookup for places tapped on the map |
 | Everything you save | **Nothing, ever.** No account, no Vela backend, no Vela telemetry; saved places, history and settings stay on the phone |
 
@@ -89,7 +89,15 @@ The F-Droid badge is **Vela's own repository**, not the f-droid.org catalog. Add
 `https://pimpinpumpkin.github.io/Vela/repo` to any F-Droid client and it serves
 the same signed APKs, weekly stable by default (fingerprint and nightly setup in
 [FDROID.md](FDROID.md)). Or take an APK straight from
-[Releases](https://github.com/PimpinPumpkin/Vela/releases).
+[Releases](https://github.com/PimpinPumpkin/Vela/releases): releases from the
+nightly of October 22, 2026 on carry one APK per chip type, and almost every phone
+wants `vela-maps-arm64.apk`. `vela-maps-all.apk` runs on any phone. Obtainium, the
+F-Droid repo and the in-app updater pick the right one by themselves.
+
+From 2027, Android on phones with Google Play will block installs and updates of apps whose
+developer has not registered with Google, Vela included for now, unless a setting is on.
+[Keep Vela updating](docs/keep-updating.md) shows how to turn it on once, and how the in-app
+updater, Obtainium, F-Droid clients and adb each behave.
 
 ### Check you got the real thing
 
@@ -104,6 +112,13 @@ Check a downloaded file against it before installing:
 
 ```bash
 apksigner verify --print-certs vela-maps-*.apk
+```
+
+With the GitHub CLI you can also see which build made the file. This names the
+workflow run and the commit (releases from before November 2026 have none):
+
+```bash
+gh attestation verify vela-maps-*.apk -R PimpinPumpkin/Vela
 ```
 
 On the phone, [App Verifier](https://github.com/soupslurpr/AppVerifier) checks
@@ -153,8 +168,8 @@ repository are published as a searchable site at
 - **No Google software on your phone.** No Play Services, no account, no app key, no ads.
   Google never sees your map browsing or your saved places, and your GPS trail
   stays on the phone. A position reaches Google only in specific requests: a
-  route from where you are, a search that ranks nearby places first, and the
-  reroute and traffic checks while you navigate. [Privacy](#privacy) has the
+  route from where you are, a pin you drop, a search that ranks nearby places
+  first, and the reroute and traffic checks while you navigate. [Privacy](#privacy) has the
   breakdown.
 - **Flock cameras on the map.** Mapped license plate cameras (the community
   DeFlock project's OpenStreetMap data) are drawn out of the box. **Avoid
@@ -183,7 +198,7 @@ repository are published as a searchable site at
   the list and on its page.
 - **Street View** in the app: look around, walk the street, go back to older
   captures, half screen over the map or full screen.
-- **Satellite imagery** from Esri.
+- **Satellite imagery** from Esri, and from Google at close zoom where Esri's stops short.
 - **Lists and saved routes.** Keep places in lists with a note each, save a route
   you like, pin a trip to the home screen, and back all of it up to a file.
   Paste a shared Google Maps list or a My Maps link into the search bar to
@@ -196,8 +211,8 @@ repository are published as a searchable site at
   signed file the app checks at launch. When Google shifts a field, a fix reaches
   every install in minutes with no app update. [`SPEC.md`](SPEC.md) sections 3
   and 11 describe it.
-- **The rest.** 19 languages, light and dark themes, optional wallpaper colors,
-  full operation by D-pad on keypad phones, a built-in updater with stable,
+- **The rest.** 22 languages, light and dark themes, optional wallpaper colors,
+  right-to-left layout for Hebrew and Persian, full operation by D-pad on keypad phones, a built-in updater with stable,
   nightly and canary channels, and Android Auto screens (a car accepts a
   sideloaded app only in some setups; see [docs/ANDROID-AUTO.md](docs/ANDROID-AUTO.md)).
 
@@ -236,7 +251,8 @@ In short, Google goes from knowing who you are and everywhere you go to answerin
 anonymous questions now and then. With the default place source your map browsing
 never reaches Google, and your GPS trace is never uploaded anywhere. While you
 navigate, Vela asks Google for fresh traffic from your current position every
-couple of minutes, which is what powers the faster-route offers and the live
+couple of minutes (a little more often while you are stuck in traffic the route
+did not show), which is what powers the faster-route offers and the live
 arrival time. **Settings → Navigation → "Live traffic re-checks while
 navigating"** turns that off. Reroutes when you leave the route stay, because
 turn-by-turn cannot work without them.
@@ -327,8 +343,9 @@ Wikidata. Transit boards come from Transitous and the agencies' own GTFS feeds. 
 prices come from the UK government's Fuel Finder, through
 [matthewgall/fuelfinder-archive](https://github.com/matthewgall/fuelfinder-archive), and
 contain public sector information licensed under the Open Government Licence v3.0.
-Satellite imagery is Esri World Imagery, with Google imagery where Esri has none
-at close zoom.
+Highway 407 ETR's toll rates come from its published rate chart, the A-25 and A-30 bridges' from
+their operators' published rate grids, and the roads' lines from OpenStreetMap. Satellite imagery
+is Esri World Imagery, with Google imagery where Esri has none at close zoom.
 
 ## License
 
@@ -336,4 +353,4 @@ at close zoom.
 
 Vela is Free Software: you can use, study, share and improve it at your will. You may use, modify and redistribute this project only if your modifications remain open source under the same license.
 
-The app bundles the Google Sans Flex font, copyright The Google Sans Flex Authors, under the [SIL Open Font License 1.1](app/src/main/assets/licenses/GoogleSansFlex-OFL.txt). Google Sans Flex is a trademark of Google LLC; Vela is not affiliated with or endorsed by Google.
+The app bundles Google Sans Flex, copyright The Google Sans Flex Authors, and Vazirmatn, copyright The Vazirmatn Project Authors, under the [SIL Open Font License 1.1](app/src/main/assets/licenses/GoogleSansFlex-OFL.txt) and [Vazirmatn license](app/src/main/assets/licenses/OFL-Vazirmatn.txt), respectively. Google Sans Flex is a trademark of Google LLC; Vela is not affiliated with or endorsed by Google.

@@ -20,6 +20,16 @@ import app.vela.core.model.TravelMode
  */
 data class SuggestResult(val places: List<Place>, val queries: List<String>)
 
+/** What a reroute's routers offered beside the route the answer leads with
+ *  ([MapDataSource.directions], [RouteGeometry.forwardPick]). */
+class TurnRoundVerdict {
+    /** The route that leads turns the car round, and a route that turned it round less (went
+     *  on, or turned round further on rather than where the car is) was offered but cost too
+     *  much more. Turning round is then the way, and asking again a moment later does not
+     *  change that. */
+    @Volatile var lessCostsMore: Boolean = false
+}
+
 interface MapDataSource {
     /** [spanMeters]: the caller's visible viewport height — widens Google's result window to
      *  match how far out the map is zoomed (the pb template's baked span is ~25 km). */
@@ -30,6 +40,10 @@ interface MapDataSource {
     /** [lang] (an `hl` code) asks the source for its answer in that language instead of the app's;
      *  the tap resolve uses it for a label written in another script. Null = the app's. */
     suspend fun search(query: String, near: LatLng? = null, spanMeters: Double? = null, rankFrom: LatLng? = null, lang: String? = null): SearchResult
+
+    /** The open search: what [search] answers with Google off, and what the app asks while Google
+     *  refuses search ([app.vela.core.data.google.SearchRefusal]). Empty when the source has none. */
+    suspend fun searchOpen(query: String, near: LatLng? = null, rankFrom: LatLng? = null): SearchResult = SearchResult(query, emptyList())
 
     /** The NEXT [pages] result pages of the same query, starting at page [fromPage] (zero-based;
      *  [search] itself covers pages 0..2). Empty when the source cannot page. */
@@ -44,6 +58,12 @@ interface MapDataSource {
      *  The full [search] is the fallback for a provider without a cheaper path. */
     suspend fun searchOnce(query: String, near: LatLng, lang: String? = null): List<Place> =
         search(query, near, lang = lang).places
+
+    /** [places] from a search along [route] (the road ahead, its first point the car), each priced
+     *  with the drive time it adds to the trip and the road distance from the car, least detour
+     *  first. Null when there is no router to ask or it did not answer: the caller keeps its own
+     *  list. */
+    suspend fun detourAlongRoute(route: List<LatLng>, places: List<Place>): List<Place>? = null
 
     /** Search-as-you-type: the provider's own autocomplete for a partial [query], biased to
      *  [near] over a window [spanMeters] wide. Places carry a location; [SuggestResult.queries]
@@ -81,9 +101,11 @@ interface MapDataSource {
      *  (`streetviewpixels-pa.googleapis.com/v1/tile`, referer-gated). */
     suspend fun streetViewTile(panoId: String, x: Int, y: Int, zoom: Int): ByteArray? = null
 
-    /** Reverse-geocode a tapped point to an address (drop-a-pin / tap-a-building).
-     *  Best-effort — returns null if nothing is found. */
-    suspend fun reverseGeocode(location: LatLng): Place? = null
+    /** Reverse-geocode a tapped point to an address (drop-a-pin / tap-a-building): earlier answers
+     *  kept on the phone, Google's dropped-pin lookup, the downloaded address packs, then
+     *  Nominatim. [packs] false skips the packs, for a caller that has just asked them.
+     *  Best-effort: null if nothing is found. */
+    suspend fun reverseGeocode(location: LatLng, packs: Boolean = true): Place? = null
 
     /** Full user reviews for a place, by Google feature id ("0x..:0x..").
      *  Best-effort — returns empty if unavailable. */
@@ -143,12 +165,27 @@ interface MapDataSource {
         // A mid-drive reroute passes what is left of its deadline so every stage (open router,
         // Google, the on-device engine) takes its share instead of the first one eating it all.
         budgetMs: Long? = null,
+        // The road the car just drove, oldest first, ending where it is (a mid-drive reroute
+        // only): a route that takes the car back along it turns it round
+        // (RouteGeometry.goesBack), and one that goes on is preferred while it costs little more.
+        behind: List<LatLng> = emptyList(),
+        // Filled in when the routes were judged against [departBearingDeg] or [behind].
+        turnRound: TurnRoundVerdict? = null,
     ): List<Route>
 
-    /** Name a PROVISIONAL alternate ([Route.provisional]) — the user picked it to drive, so turn its
-     *  polyline into real named turn-by-turn (map-matched on-device where the region's downloaded, else
-     *  snapped through OSRM). Returns the named route, or the input unchanged if it's already named /
-     *  can't be named. Default: no-op (Mock). */
+    /** The time the chooser's Drive tab would show for a trip (the fastest route's, in traffic
+     *  when known), for a travel-mode chip: one Google request when Google answers, the whole
+     *  route chain only when it does not. Null when nothing answered. Default: the whole chain. */
+    suspend fun driveEta(
+        origin: LatLng, destination: LatLng, waypoints: List<LatLng> = emptyList(),
+        avoidTolls: Boolean = false, avoidHighways: Boolean = false, avoidFerries: Boolean = false,
+    ): Double? = directions(origin, destination, TravelMode.DRIVE, waypoints, avoidTolls, avoidHighways, avoidFerries)
+        .minOfOrNull { it.durationInTrafficSeconds ?: it.durationSeconds }
+
+    /** Name a PROVISIONAL alternate ([Route.provisional]): the user picked it to drive, or it leads
+     *  a drive's own answer, so its line gets real named turn-by-turn, built the way the top route
+     *  is. Returns the named route, or the input unchanged if it's already named / can't be named.
+     *  Default: no-op (Mock). */
     suspend fun nameRoute(
         route: Route,
         origin: LatLng,
@@ -157,6 +194,11 @@ interface MapDataSource {
         avoidTolls: Boolean = false,
         avoidHighways: Boolean = false,
         avoidFerries: Boolean = false,
+        // A reroute's departure heading: the snap starts the way the car points, as every other
+        // reroute fetch does. Null for a pick made while planning.
+        departBearingDeg: Double? = null,
+        // A reroute naming inside its deadline: the shorter waits an urgent fetch has.
+        urgent: Boolean = false,
     ): Route = route
 }
 

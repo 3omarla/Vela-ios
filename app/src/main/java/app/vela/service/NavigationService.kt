@@ -28,6 +28,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import java.text.DateFormat
@@ -49,6 +53,11 @@ import javax.inject.Inject
  * `NavSession.onLocation` from its own location collector independently of this
  * service. The service is best-effort polish (background continuation +
  * notification), never a hard dependency of navigation.
+ *
+ * It also runs while a car screen is up with no drive, showing the car card ([NavServiceMode.CAR],
+ * [holdForCar]): the foreground service is what keeps the car map's fixes coming with the phone
+ * locked. It adds no location request of its own; the car session's and the map's collectors share
+ * the provider's one registration.
  */
 @AndroidEntryPoint
 class NavigationService : Service() {
@@ -61,19 +70,34 @@ class NavigationService : Service() {
 
     /** The live update's tracker puck, drawn once per process. */
     private var cachedPuck: android.graphics.Bitmap? = null
+    private var cachedPuckKey = "" // PuckStyle.key(): the icon can change mid-drive (PuckPicker)
     // One-entry glyph cache (state ticks ~1 Hz; the type changes only at each turn).
     // Keyed on the accent too, so flipping Material You mid-drive recolors the arrow.
     private var cachedGlyph: Bitmap? = null
     private var cachedGlyphType: ManeuverType? = null
     private var cachedGlyphAccent: Int = 0
 
+    /** What the notification shows now ([NavServiceMode]). */
+    private var mode = NavServiceMode.OFF
+    /** The service is in the foreground with its card up. */
+    private var foreground = false
+    /** The newest start delivered. The service stops only with this id, so a start already on its
+     *  way (a car connecting as the last drive ends) is not dropped before it calls
+     *  `startForeground`, which Android punishes by ending the app. */
+    private var lastStartId = 0
+
+    /** The notification's text in the app language: a service's own context is in the phone's. */
+    override fun getResources(): android.content.res.Resources = app.vela.ui.AppLocale.appResources ?: super.getResources()
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         if (intent?.action == ACTION_STOP) {
             navSession.stop()
-            teardown()
-            return START_NOT_STICKY
+            // With a car screen up the card goes back to the car card and the service stays.
+            if (foreground) render(navSession.state.value, app.vela.car.CarBridge.live) else teardown()
+            return if (foreground) START_STICKY else START_NOT_STICKY
         }
         // Pause/resume from the notification: the phone is usually in a cradle and the stop you
         // are pulling into is decided from behind the wheel, so the hold has to be reachable
@@ -88,97 +112,179 @@ class NavigationService : Service() {
         // NotAllowed, or a SecurityException when the location grant isn't in the state
         // the FGS-location type requires). Never let that crash the app — nav keeps
         // working in the foreground because the ViewModel feeds NavSession itself.
+        val s = navSession.state.value
+        val car = app.vela.car.CarBridge.live
+        val target = NavServiceMode.next(mode, car, s.navigating, s.arrived)
         try {
-            startForegroundCompat(buildNotification())
+            startForegroundCompat(if (target == NavServiceMode.CAR) carNotification() else buildNotification())
+            foreground = true
         } catch (t: Throwable) {
             Log.w(TAG, "foreground start failed; continuing without the nav service", t)
-            stopSelf()
+            // A card already up (a start asked again while the car is connected) stays as it was.
+            if (foreground) return START_STICKY
+            stopSelf(startId)
             return START_NOT_STICKY
         }
+        if (target == NavServiceMode.CAR || target == NavServiceMode.DRIVE) {
+            mode = target
+            if (target == NavServiceMode.DRIVE) lastNotifKey = notifKey(s)
+        }
 
-        // Backgrounded turn alerts (user 2026-07-24): the ongoing notification is deliberately
-        // silent/minimized, but when guidance SPEAKS while the app isn't visible, the shade
-        // should show the turn the voice just said. Post-mute hook, so a muted drive stays
-        // quiet in the shade too; foreground drives already show the banner card.
+        // A turn the voice says while the app is not on screen drops down as a banner. The banner is
+        // the drive's own card, moved to the turn channel (HIGH) for [ALERT_HOLD_MS] and posted to
+        // alert again, then moved back: one notification, never a second card beside it. Held
+        // that long because the system takes a heads-up down as soon as its channel drops below
+        // HIGH. Post-mute hook, so a muted drive pops nothing. Only the drive's card drops down:
+        // the car card stays put whatever the voice says.
         voice.onPromptAlert = {
-            if (!app.vela.ui.AppVisibility.foreground.value) {
-                runCatching { notificationManager().notify(TURN_ALERT_ID, buildTurnAlert()) }
+            if (mode == NavServiceMode.DRIVE && !app.vela.ui.AppVisibility.foreground.value && turnChannelOn()) {
+                alertUntilMs = android.os.SystemClock.elapsedRealtime() + ALERT_HOLD_MS
+                runCatching { notificationManager().notify(NOTIF_ID, buildNotification(alert = true)) }
+                alertEnd?.cancel()
+                alertEnd = scope.launch {
+                    kotlinx.coroutines.delay(ALERT_HOLD_MS)
+                    val st = navSession.state.value
+                    if (mode == NavServiceMode.DRIVE && st.navigating && !st.arrived) runCatching { notificationManager().notify(NOTIF_ID, buildNotification()) }
+                }
             }
         }
+        // The per-turn second card older builds posted, in case one is still up.
+        runCatching { notificationManager().cancel(OLD_TURN_ALERT_ID) }
 
         if (!observing) {
             observing = true
-            navSession.state
-                .onEach { s ->
-                    when {
-                        !s.navigating && !s.arrived -> teardown()
-                        s.arrived -> {
-                            // Arrival is TERMINAL for the service: the old `!navigating &&
-                            // !arrived` condition kept the location-typed FGS, the ongoing
-                            // notification and 1 Hz GPS alive INDEFINITELY if the driver
-                            // pocketed the phone without tapping Done. DETACH FIRST, then post
-                            // the dismissable arrival notification — posting before the detach
-                            // lets the system re-stamp FLAG_FOREGROUND_SERVICE onto the record
-                            // and it stays non-swipeable on older APIs.
-                            runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
-                            runCatching {
-                                notificationManager().notify(
-                                    NOTIF_ID,
-                                    buildNotification().also {
-                                        it.flags = it.flags and
-                                            (Notification.FLAG_ONGOING_EVENT or Notification.FLAG_FOREGROUND_SERVICE).inv()
-                                    },
-                                )
-                            }
-                            stopSelf()
-                        }
-                        // Only when something it SHOWS changed: the session emits on every fix and
-                        // more, and each post rebuilt the glyph and puck bitmaps and made the system
-                        // redraw the row, the lock-screen live update and the status chip.
-                        else -> {
-                            val key = notifKey(s)
-                            if (key != lastNotifKey) {
-                                lastNotifKey = key
-                                runCatching { notificationManager().notify(NOTIF_ID, buildNotification()) }
-                            }
-                        }
-                    }
-                }
+            // The step sensor only while the session is parked near its destination (WalkAwayArrival):
+            // getting out and walking off ends the drive as arrived, the screen off and the phone in
+            // a pocket included. Off again the moment the car drives or the drive ends.
+            @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+            navSession.walkWatch
+                .flatMapLatest { on -> if (on) app.vela.core.location.WalkSense.steps(this) else emptyFlow() }
+                .onEach { navSession.onWalkStep(it.tSec) }
+                .launchIn(scope)
+            // The drive's state and the car screen together decide the card ([NavServiceMode]).
+            combine(navSession.state, app.vela.car.CarBridge.liveState) { st, carUp -> st to carUp }
+                .onEach { (st, carUp) -> render(st, carUp) }
                 .launchIn(scope)
         }
-        return START_STICKY
+        // A start that found nothing to show (no drive and no car, or an arrival) ends here and
+        // does not wait for the next state change.
+        if (target == NavServiceMode.OFF || target == NavServiceMode.ARRIVED) render(s, car)
+        return if (foreground) START_STICKY else START_NOT_STICKY
     }
 
     private var lastNotifKey: String? = null
+
+    /** Moves the notification to what [NavServiceMode.next] says for this state. */
+    private fun render(s: NavSession.State, car: Boolean) {
+        val was = mode
+        mode = NavServiceMode.next(was, car, s.navigating, s.arrived)
+        when (mode) {
+            NavServiceMode.OFF -> if (foreground) teardown()
+            NavServiceMode.ARRIVED -> if (foreground) arrive()
+            NavServiceMode.CAR -> if (was != NavServiceMode.CAR) {
+                runCatching { notificationManager().notify(NOTIF_ID, carNotification()) }
+            }
+            // Only when something it SHOWS changed: the session emits on every fix and more, and
+            // each post rebuilt the glyph and puck bitmaps and made the system redraw the row, the
+            // lock-screen live update and the status chip.
+            NavServiceMode.DRIVE -> {
+                val key = notifKey(s)
+                if (was != NavServiceMode.DRIVE || key != lastNotifKey) {
+                    lastNotifKey = key
+                    runCatching { notificationManager().notify(NOTIF_ID, buildNotification()) }
+                }
+            }
+        }
+    }
+
+    /**
+     * An arrival with no car screen up is TERMINAL for the service: the old `!navigating &&
+     * !arrived` condition kept the location-typed FGS, the ongoing notification and 1 Hz GPS alive
+     * INDEFINITELY if the driver pocketed the phone without tapping Done. DETACH FIRST, then post
+     * the dismissable arrival notification: posting before the detach lets the system re-stamp
+     * FLAG_FOREGROUND_SERVICE onto the record and it stays non-swipeable on older APIs.
+     */
+    private fun arrive() {
+        foreground = false
+        runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
+        runCatching {
+            notificationManager().notify(
+                NOTIF_ID,
+                buildNotification().also {
+                    it.flags = it.flags and
+                        (Notification.FLAG_ONGOING_EVENT or Notification.FLAG_FOREGROUND_SERVICE).inv()
+                },
+            )
+        }
+        stopSelf(lastStartId)
+    }
+
+    /** Material You (issue #15): the notifications' accent and the arrow tile follow the system
+     *  accent when the user opted into dynamic color; Vela teal otherwise (the in-app theme). */
+    private fun accent(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && DynamicColor.isOn(this)) {
+            getColor(android.R.color.system_accent1_600)
+        } else {
+            NavGlyphs.TEAL
+        }
+
+    /** The car card: a car screen is up and no drive runs. Quiet and on its own channel, so it can
+     *  be hidden in Android's settings without hiding the drive. Tapping it opens Vela. */
+    private fun carNotification(): Notification {
+        ensureChannel()
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(this, CAR_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_car_drive)
+            .setContentTitle(getString(R.string.navservice_car_title))
+            .setColor(accent())
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setShowWhen(false)
+            .setContentIntent(open)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+    }
 
     /** What the ongoing notification shows, as text: equal keys draw the same notification. */
     private fun notifKey(s: NavSession.State): String {
         val total = s.route?.distanceMeters ?: 0.0
         val pct = if (total > 0.0) (s.nav.traveledM * 100.0 / total).toInt() else 0
         return listOf(
-            s.maneuverText, formatDistance(s.nav.distanceToNextManeuver), formatDuration(s.remainingDuration),
+            notifTitle(s), formatDistance(s.nav.distanceToNextManeuver), formatDuration(s.remainingDuration),
             formatDistance(s.remainingDistance), s.fasterRoute != null, s.fasterSavingSeconds.toInt() / 60,
             s.paused, s.nav.stepIndex, pct, System.currentTimeMillis() / 60_000,
             s.nextStop?.let { formatDuration(it.seconds) + formatDistance(it.distanceM) + it.label }.orEmpty(),
         ).joinToString("|")
     }
 
-    private fun buildNotification(): Notification {
+    /** The notification's title ([NavNotifText.title]). */
+    private fun notifTitle(s: NavSession.State): String {
+        val latin = app.vela.ui.nav.DriveNames.dict(voice.roadNameLatin, s.route)
+        return NavNotifText.title(s, { id, args -> getString(id, *args) }, ::formatDistance) { app.vela.ui.nav.DriveNames.text(it, latin) }
+    }
+
+    /** Off when the user turned the turn channel off: the drive's card would vanish while on it. */
+    private fun turnChannelOn(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            (notificationManager().getNotificationChannel(TURN_CHANNEL_ID)?.importance ?: NotificationManager.IMPORTANCE_NONE) >=
+            NotificationManager.IMPORTANCE_HIGH
+
+    private var alertUntilMs = 0L
+    private var alertEnd: kotlinx.coroutines.Job? = null
+
+    /** The drive's card. [alert] posts it to drop down as a banner (a spoken turn in the
+     *  background); while [alertUntilMs] runs, updates stay on the turn channel without alerting. */
+    private fun buildNotification(alert: Boolean = false): Notification {
         ensureChannel()
         val s = navSession.state.value
         // Google-style: lead with the distance to the next turn ("In 500 ft · Turn right
         // onto Main St") when we have it, so the collapsed notification reads at a glance.
-        val title = when {
-            s.arrived -> getString(R.string.navservice_notif_title_arrived)
-            s.maneuverText.isEmpty() -> getString(R.string.navservice_notif_title_navigating)
-            s.nav.distanceToNextManeuver > 0.0 ->
-                getString(
-                    R.string.navservice_notif_title_in_distance,
-                    formatDistance(s.nav.distanceToNextManeuver),
-                    s.maneuverText,
-                )
-            else -> s.maneuverText
-        }
+        val title = notifTitle(s)
         val text = if (s.arrived) {
             ""
         } else {
@@ -221,18 +327,8 @@ class NavigationService : Service() {
         // The big left-hand arrow: the CURRENT maneuver's glyph (white on Vela teal), so the
         // notification shows WHAT to do, not just how far. Cached per type - state ticks every
         // second and re-rasterizing an identical bitmap each tick is waste.
-        val maneuverType = if (s.arrived) {
-            ManeuverType.ARRIVE
-        } else {
-            s.route?.maneuvers?.getOrNull(s.nav.stepIndex)?.type
-        }
-        // Material You (issue #15): the arrow tile + accent row follow the system accent when
-        // the user opted into dynamic color; Vela teal otherwise (matches the in-app theme).
-        val accent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && DynamicColor.isOn(this)) {
-            getColor(android.R.color.system_accent1_600)
-        } else {
-            NavGlyphs.TEAL
-        }
+        val maneuverType = NavNotifText.glyph(s)
+        val accent = accent()
         val largeIcon = maneuverType?.let { t ->
             cachedGlyph?.takeIf { cachedGlyphType == t && cachedGlyphAccent == accent } ?: NavGlyphs.bitmap(
                 t,
@@ -240,14 +336,15 @@ class NavigationService : Service() {
                 background = accent,
             ).also { cachedGlyph = it; cachedGlyphType = t; cachedGlyphAccent = accent }
         }
-        val b = NotificationCompat.Builder(this, CHANNEL_ID)
+        val turnChannel = alert || android.os.SystemClock.elapsedRealtime() < alertUntilMs
+        val b = NotificationCompat.Builder(this, if (turnChannel) TURN_CHANNEL_ID else CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_nav)
             .setContentTitle(title)
             .setContentText(text)
             .setLargeIcon(largeIcon)
             .setColor(accent) // dynamic accent when Material You is on, VelaTeal otherwise
             .setOngoing(true)
-            .setOnlyAlertOnce(true)
+            .setOnlyAlertOnce(!alert)
             .setShowWhen(false) // the post time is noise on a continuously-updating nav card
             .setContentIntent(open)
             .addAction(
@@ -263,7 +360,9 @@ class NavigationService : Service() {
         // card draws its blue arrow dot there and keeps the turn glyph as the large icon on the
         // right, user 2026-09-22); it used to be the maneuver glyph, which changed shape at every
         // turn and read as the next action rather than the car.
-        val puck = cachedPuck ?: app.vela.ui.map.navPuckBitmap(scale = 1f).also { cachedPuck = it }
+        val puckKey = app.vela.ui.PuckStyle.key()
+        val puck = cachedPuck?.takeIf { cachedPuckKey == puckKey }
+            ?: app.vela.ui.map.navPuckBitmap(scale = 1f).also { cachedPuck = it; cachedPuckKey = puckKey }
         promoteToLiveUpdate(b, s, puck)
         return b.build()
     }
@@ -324,9 +423,7 @@ class NavigationService : Service() {
             if (points.isNotEmpty()) style.setProgressPoints(points)
             b.setStyle(style)
             b.setRequestPromotedOngoing(true)
-            if (!s.arrived && s.nav.distanceToNextManeuver > 0.0) {
-                b.setShortCriticalText(formatDistance(s.nav.distanceToNextManeuver))
-            }
+            NavNotifText.chipMeters(s)?.let { b.setShortCriticalText(formatDistance(it)) }
         }.onFailure { android.util.Log.d("VelaNav", "live update not applied: ${it.javaClass.simpleName}") }
     }
 
@@ -336,34 +433,6 @@ class NavigationService : Service() {
         else -> TRAFFIC_CLEAR
     }
 
-
-    /** The transient heads-up posted when guidance speaks in the background: same title/text as
-     *  the ongoing card, but on the HIGH channel (visual pop, no sound - the voice IS the sound),
-     *  its own id (a posted notification can never change channel, so the FGS card can't just be
-     *  re-posted louder), self-expiring so the shade doesn't collect two nav rows. */
-    private fun buildTurnAlert(): Notification {
-        ensureChannel()
-        val base = buildNotification()
-        return NotificationCompat.Builder(this, TURN_CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_nav)
-            .setContentTitle(base.extras.getCharSequence(Notification.EXTRA_TITLE))
-            .setContentText(base.extras.getCharSequence(Notification.EXTRA_TEXT))
-            .setLargeIcon(cachedGlyph)
-            .setColor(base.color)
-            .setAutoCancel(true)
-            .setTimeoutAfter(TURN_ALERT_TIMEOUT_MS)
-            .setShowWhen(false)
-            .setContentIntent(
-                PendingIntent.getActivity(
-                    this, 0, Intent(this, MainActivity::class.java),
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                ),
-            )
-            .setCategory(NotificationCompat.CATEGORY_NAVIGATION)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .build()
-    }
 
     private fun startForegroundCompat(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -375,49 +444,16 @@ class NavigationService : Service() {
 
     private fun teardown() {
         voice.onPromptAlert = null
+        foreground = false
+        mode = NavServiceMode.OFF
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         // Also clear a DETACHED arrival notification (the arrived branch posts one dismissable —
         // tapping Done in-app must not leave it stranded in the shade).
         runCatching { notificationManager().cancel(NOTIF_ID) }
-        runCatching { notificationManager().cancel(TURN_ALERT_ID) }
-        stopSelf()
+        stopSelf(lastStartId)
     }
 
-    private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            // DEFAULT importance with no sound and no buzz, which is what Google Maps' own
-            // navigation channel is. LOW would be quieter still, but the system files a LOW channel
-            // as "silent" and a phone set to hide silent notifications on the lock screen then hides
-            // the drive - which is the one place a live update is worth having. A foreground
-            // notification with ONLY_ALERT_ONCE and no sound makes no noise at DEFAULT either.
-            // (A channel's importance is fixed once it exists, so this is a new id; the old one is
-            // removed so it does not sit in Settings doing nothing.)
-            notificationManager().deleteNotificationChannel(OLD_CHANNEL_ID)
-            notificationManager().createNotificationChannel(
-                NotificationChannel(
-                    CHANNEL_ID,
-                    getString(R.string.navservice_channel_name),
-                    NotificationManager.IMPORTANCE_DEFAULT,
-                ).apply {
-                    setSound(null, null)
-                    enableVibration(false)
-                },
-            )
-            // HIGH so it pops as a heads-up, but explicitly soundless and buzz-free: the spoken
-            // guidance is the audio channel, and a system ding on top of "turn right onto..."
-            // would double-announce every turn.
-            notificationManager().createNotificationChannel(
-                NotificationChannel(
-                    TURN_CHANNEL_ID,
-                    getString(R.string.navservice_channel_turns_name),
-                    NotificationManager.IMPORTANCE_HIGH,
-                ).apply {
-                    setSound(null, null)
-                    enableVibration(false)
-                },
-            )
-        }
-    }
+    private fun ensureChannel() = ensureNavChannels(this)
 
     private fun notificationManager(): NotificationManager = getSystemService()!!
 
@@ -427,20 +463,74 @@ class NavigationService : Service() {
     }
 
     companion object {
+        /** The drive's notification channels, also used by transit guidance ([TransitGuideService]). */
+        fun ensureNavChannels(context: Context) {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                // DEFAULT importance with no sound and no buzz, which is what Google Maps' own
+                // navigation channel is. LOW would be quieter still, but the system files a LOW channel
+                // as "silent" and a phone set to hide silent notifications on the lock screen then hides
+                // the drive - which is the one place a live update is worth having. A foreground
+                // notification with ONLY_ALERT_ONCE and no sound makes no noise at DEFAULT either.
+                // (A channel's importance is fixed once it exists, so this is a new id; the old one is
+                // removed so it does not sit in Settings doing nothing.)
+                nm.deleteNotificationChannel(OLD_CHANNEL_ID)
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        CHANNEL_ID,
+                        context.getString(R.string.navservice_channel_name),
+                        NotificationManager.IMPORTANCE_DEFAULT,
+                    ).apply {
+                        setSound(null, null)
+                        enableVibration(false)
+                    },
+                )
+                // HIGH so a spoken turn's card drops down as a banner (and transit's "get off at the
+                // next stop"), but soundless and buzz-free: the voice is the sound.
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        TURN_CHANNEL_ID,
+                        context.getString(R.string.navservice_channel_turns_name),
+                        NotificationManager.IMPORTANCE_HIGH,
+                    ).apply {
+                        setSound(null, null)
+                        enableVibration(false)
+                    },
+                )
+                // The car card's own channel, LOW (silent): it says only that a car is connected.
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        CAR_CHANNEL_ID,
+                        context.getString(R.string.navservice_channel_car_name),
+                        NotificationManager.IMPORTANCE_LOW,
+                    ).apply {
+                        setSound(null, null)
+                        enableVibration(false)
+                        setShowBadge(false)
+                    },
+                )
+            }
+        }
+
         private const val TAG = "VelaNavService"
         private const val ACTION_STOP = "app.vela.service.NAV_STOP"
         private const val ACTION_PAUSE = "app.vela.service.NAV_PAUSE"
-        private const val CHANNEL_ID = "vela_nav_drive"
+        internal const val CHANNEL_ID = "vela_nav_drive"
         /** The LOW-importance channel the drive used to live on, deleted on first run. */
         private const val OLD_CHANNEL_ID = "vela_nav"
-        private const val TURN_CHANNEL_ID = "vela_nav_turns"
+        internal const val TURN_CHANNEL_ID = "vela_nav_turns"
+        /** The car card's channel ([carNotification]). */
+        internal const val CAR_CHANNEL_ID = "vela_car"
         private const val NOTIF_ID = 42
 
         /** The live-update bar's color for road that is not congested: the route line's own blue,
          *  so the notification and the map agree about what the drive looks like. */
         private const val TRAFFIC_CLEAR = 0xFF1F6FEB.toInt()
-        private const val TURN_ALERT_ID = 43
-        private const val TURN_ALERT_TIMEOUT_MS = 9_000L
+        /** The per-turn second card older builds posted beside this one. */
+        private const val OLD_TURN_ALERT_ID = 43
+        /** How long a turn's banner keeps the card on the turn channel. The system's heads-up
+         *  lasts about 5 s; moving back sooner takes it down early. */
+        private const val ALERT_HOLD_MS = 8_000L
 
         /** Best-effort: start the background nav service. A failure here (background
          *  start not allowed, OEM restriction) is swallowed — foreground nav, driven
@@ -457,6 +547,23 @@ class NavigationService : Service() {
                     Intent(context, NavigationService::class.java).setAction(ACTION_STOP),
                 )
             }
+        }
+
+        /**
+         * The car card while a car screen is up (issue #1099). Android counts an app whose only
+         * screen is the car's as in the background, and once the phone locks it stops that app's
+         * location unless a location foreground service runs; the Car App Library says to run one.
+         * Asked when the car session gets location and each time the phone app comes on screen:
+         * from Android 11 a service started with the app in the background gets no location
+         * unless Vela may use location all the time, and one started again from the foreground
+         * gets it. A start Android refuses is dropped ([start]).
+         */
+        fun holdForCar(context: Context) {
+            if (!app.vela.car.CarBridge.live) return
+            val granted = app.vela.car.CarLocationAccess.PERMISSIONS.any {
+                ContextCompat.checkSelfPermission(context, it) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            }
+            if (granted) start(context)
         }
     }
 }

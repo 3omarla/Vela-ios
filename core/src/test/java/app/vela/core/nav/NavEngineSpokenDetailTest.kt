@@ -59,7 +59,7 @@ class NavEngineSpokenDetailTest {
         SpokenDetail.mode = SpokenDetail.Mode.BRIEF
         val (said, buzzes) = approach(turn, 10.0)
         assertEquals("$said", 1, said.size)
-        assertTrue(said[0], said[0].endsWith("Turn left") && said[0].startsWith("In 150"))
+        assertTrue(said[0], said[0].endsWith("turn left") && said[0].startsWith("In 150"))
         assertEquals("one on the approach, one at the turn", 2, buzzes)
     }
 
@@ -68,7 +68,7 @@ class NavEngineSpokenDetailTest {
         val said = approach(ramp, 30.0).first
         assertEquals("$said", 1, said.size)
         // 30 m/s puts the far prompt 1050 m out.
-        assertTrue(said[0], said[0].contains("Take exit 12") && !said[0].contains("Sacramento") && said[0].startsWith("In 1"))
+        assertTrue(said[0], said[0].contains("take exit 12") && !said[0].contains("Sacramento") && said[0].startsWith("In 1"))
     }
 
     @Test fun `exits only is silent for a turn in town`() {
@@ -96,9 +96,11 @@ class NavEngineSpokenDetailTest {
     @Test fun `the line prepared ahead of time is the one that is spoken`() {
         SpokenDetail.mode = SpokenDetail.Mode.BRIEF
         val ready = NavEngine.upcomingPrompts(turn, fromStep = 1, spoken = emptySet(), speedMps = 10.0, imperial = false)
-        assertEquals(approach(turn, 10.0).first, ready)
+        // The turn's one line, then the arrival's.
+        assertEquals(approach(turn, 10.0).first, ready.take(1))
+        assertTrue(ready.drop(1).none { "Turn" in it })
         SpokenDetail.mode = SpokenDetail.Mode.EXITS
-        assertTrue(NavEngine.upcomingPrompts(turn, fromStep = 1, spoken = emptySet(), speedMps = 10.0, imperial = false).isEmpty())
+        assertTrue(NavEngine.upcomingPrompts(turn, fromStep = 1, spoken = emptySet(), speedMps = 10.0, imperial = false).none { "Turn" in it })
     }
 
     @Test fun `exits only still says the destination is ahead`() {

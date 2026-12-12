@@ -1,5 +1,6 @@
 package app.vela.ui.map
 
+import app.vela.core.model.bearingTo
 import app.vela.core.model.distanceTo
 import kotlin.math.abs
 import kotlin.math.atan
@@ -76,6 +77,10 @@ internal object NavFraming {
      *  stands there, which 24 dp did not hold
      *  (it sat half under the card on a drive, #781). */
     const val TURN_MARGIN_DP = 72.0
+
+    /** Heading-up with the camera not turned toward the turn, the turn is kept this far in from
+     *  the map's side edge: half the turn callout's width and a gap. */
+    const val TURN_SIDE_MARGIN_DP = 48.0
 
     /** MapLibre's world at z0 is 512 px wide; the equator in meters. Zoom, latitude and meters
      *  per dp relate through these two. */
@@ -163,19 +168,25 @@ internal object NavFraming {
 
     /**
      * Ground dp, at the center's scale, from the arrow to the screen row [upDp] above it, on a map
-     * [heightDp] tall tilted [tiltDeg]. Flat, that is [upDp] itself. Tilted, the ground beyond the
+     * [heightDp] tall tilted [tiltDeg], the arrow [belowCenterDp] under the view's center (0 on the
+     * phone, whose padding puts the center of the view on the arrow). Flat, that is [upDp] itself. Tilted, the ground beyond the
      * arrow is drawn smaller, so a screen row reaches farther. The mirror of
      * `CarFraming.targetOffset`, for a row above the center: a point g beyond the center sits
      * `atan((d sin p + g) / (d cos p)) - p` above the view axis, shown at `tan(angle) d` pixels,
      * solved for g. Infinite at the horizon and past it.
      */
-    fun groundAhead(upDp: Double, tiltDeg: Double, heightDp: Double): Double {
+    fun groundAhead(upDp: Double, tiltDeg: Double, heightDp: Double, belowCenterDp: Double = 0.0): Double {
         if (tiltDeg <= 0.0 || heightDp <= 0.0) return upDp
         val p = Math.toRadians(tiltDeg)
         val d = cameraDistanceDp(heightDp)
-        val a = p + atan(upDp / d)
+        // An arrow [belowCenterDp] under the view's center (the car's snapshot, which moves the
+        // target instead of padding the view): the row is that much less above the center, and
+        // the ground from the arrow up to the center is added.
+        val a = p + atan((upDp - belowCenterDp) / d)
         if (a >= Math.PI / 2 - 1e-6) return Double.POSITIVE_INFINITY
-        return d * cos(p) * tan(a) - d * sin(p)
+        val fromCenter = d * cos(p) * tan(a) - d * sin(p)
+        if (belowCenterDp == 0.0) return fromCenter
+        return fromCenter + app.vela.car.CarFraming.targetOffset(belowCenterDp, 0.0, tiltDeg, heightDp).first
     }
 
     /** The screen row above the arrow that a ground point [aheadDp] beyond it lands on: the
@@ -196,12 +207,60 @@ internal object NavFraming {
      * at latitude [latDeg]. A turn off to the side lands lower than that row, never higher. NaN
      * when there is nothing to frame (no distance, no room above the arrow). Not floored.
      */
-    fun turnZoom(groundM: Double, upDp: Double, heightDp: Double, tiltDeg: Double, latDeg: Double): Double {
+    fun turnZoom(groundM: Double, upDp: Double, heightDp: Double, tiltDeg: Double, latDeg: Double, belowCenterDp: Double = 0.0): Double {
         if (groundM <= 0.0 || upDp <= 0.0 || heightDp <= 0.0) return Double.NaN
-        val g = groundAhead(upDp, tiltDeg, heightDp)
+        val g = groundAhead(upDp, tiltDeg, heightDp, belowCenterDp)
         if (!g.isFinite() || g <= 0.0) return Double.NaN
         return log2(EARTH_CIRCUMFERENCE_M * cos(Math.toRadians(latDeg)) * g / (WORLD_PX_Z0 * groundM))
     }
+
+    /**
+     * The zoom at which a point [groundM] meters from the arrow and [offDeg] off its heading sits
+     * [halfWidthDp] to the side of the arrow's column: the side fit of a heading-up camera that
+     * is not turned toward the turn ("Turn toward the next turn" off, issue #1122). Tilted
+     * [tiltDeg], a point g ground dp beyond the view's center is `d + g sin p` from the camera
+     * along its axis, so a ground offset l across it is drawn `l d / (d + g sin p)` dp from the
+     * column, `d` being [cameraDistanceDp]; [belowCenterDp] is the arrow under the center, as in
+     * [groundAhead]. Solved for the meters per dp. NaN when the point fits at any zoom (straight
+     * ahead, or far enough up a tilted view) or there is no room.
+     */
+    fun sideZoom(groundM: Double, offDeg: Double, halfWidthDp: Double, tiltDeg: Double, heightDp: Double, latDeg: Double, belowCenterDp: Double = 0.0): Double {
+        val off = Math.toRadians(offDeg)
+        val side = groundM * abs(sin(off))
+        if (side < 1.0 || halfWidthDp <= 0.0 || heightDp <= 0.0) return Double.NaN
+        val aheadM = max(0.0, groundM * cos(off))
+        val sp = sin(Math.toRadians(tiltDeg.coerceIn(0.0, 89.0)))
+        val d = cameraDistanceDp(heightDp)
+        // Ground dp from the arrow up to the view's center: none on the phone.
+        val c = if (belowCenterDp == 0.0) 0.0 else if (tiltDeg <= 0.0) belowCenterDp else app.vela.car.CarFraming.targetOffset(belowCenterDp, 0.0, tiltDeg, heightDp).first
+        val room = halfWidthDp * (d - c * sp)
+        if (room <= 0.0) return Double.NaN
+        val mPerDp = (side * d - halfWidthDp * aheadM * sp) / room
+        if (mPerDp <= 0.0) return Double.NaN
+        return log2(EARTH_CIRCUMFERENCE_M * cos(Math.toRadians(latDeg)) / (WORLD_PX_Z0 * mPerDp))
+    }
+
+    /**
+     * [aheadZoom] (the turn's zoom from [turnZoomFlattening]) with the side fit: no closer than
+     * [sideZoom] at the tilt the camera has at the answer ([tiltAt]). A lower zoom lies flatter
+     * and draws the side wider, so the fit is iterated down to its fixed point. NaN when there is
+     * nothing ahead to frame.
+     */
+    fun withSide(aheadZoom: Double, groundM: Double, offDeg: Double, halfWidthDp: Double, tiltWantedDeg: Double, heightDp: Double, latDeg: Double, belowCenterDp: Double = 0.0): Double {
+        if (aheadZoom.isNaN()) return aheadZoom
+        var z = aheadZoom
+        repeat(SIDE_FIT_ROUNDS) {
+            val side = sideZoom(groundM, offDeg, halfWidthDp, tiltAt(z, tiltWantedDeg), heightDp, latDeg, belowCenterDp)
+            val next = if (side.isNaN()) aheadZoom else min(aheadZoom, side)
+            if (abs(next - z) < 1e-4) return next
+            z = next
+        }
+        return z
+    }
+
+    /** At most this many rounds for [withSide]'s fixed point; it moves one way only and settles
+     *  inside a few. */
+    private const val SIDE_FIT_ROUNDS = 12
 
     /** The tilt the drive camera takes at [zoom] when it wants [wantedDeg]: flatter below
      *  `NAV_TILT_FULL_ZOOM` (`navTiltCap`), whether a pinch or the zoom to the next turn took it there. */
@@ -213,14 +272,14 @@ internal object NavFraming {
      * out further still. The fixed point is bisected between the flat answer and the one at the
      * wanted tilt; twelve halvings leave less than 0.001 of a level.
      */
-    fun turnZoomFlattening(groundM: Double, upDp: Double, heightDp: Double, tiltWantedDeg: Double, latDeg: Double): Double {
-        val atWanted = turnZoom(groundM, upDp, heightDp, tiltWantedDeg, latDeg)
+    fun turnZoomFlattening(groundM: Double, upDp: Double, heightDp: Double, tiltWantedDeg: Double, latDeg: Double, belowCenterDp: Double = 0.0): Double {
+        val atWanted = turnZoom(groundM, upDp, heightDp, tiltWantedDeg, latDeg, belowCenterDp)
         if (atWanted.isNaN() || tiltAt(atWanted, tiltWantedDeg) >= tiltWantedDeg - 1e-9) return atWanted
-        var lo = turnZoom(groundM, upDp, heightDp, 0.0, latDeg)
+        var lo = turnZoom(groundM, upDp, heightDp, 0.0, latDeg, belowCenterDp)
         var hi = atWanted
         repeat(12) {
             val mid = (lo + hi) / 2
-            if (turnZoom(groundM, upDp, heightDp, tiltAt(mid, tiltWantedDeg), latDeg) > mid) lo = mid else hi = mid
+            if (turnZoom(groundM, upDp, heightDp, tiltAt(mid, tiltWantedDeg), latDeg, belowCenterDp) > mid) lo = mid else hi = mid
         }
         return (lo + hi) / 2
     }
@@ -232,12 +291,10 @@ internal object NavFraming {
         if (turnZoom.isNaN()) speedZoom else min(speedZoom, max(turnZoom, floor))
 
     /** The floor in use: the user's pick under Navigation (`ZoomToTurn.floor`), else the
-     *  `turnZoomMin` dial (`debug.vela.tune.turnZoomMin` on a test phone, else calibration's),
-     *  [ZOOM_TURN_MIN] without either. */
+     *  `turnZoomMin` dial (8 to [ZOOM_FLOOR]), [ZOOM_TURN_MIN] without either. Read every frame. */
     fun turnFloor(): Double =
         app.vela.ui.ZoomToTurn.floor.value.takeIf { it > 0.0 }
-            ?: app.vela.ui.AppTune.local("turnZoomMin")
-            ?: app.vela.core.config.CalibrationStore.latest.tune("turnZoomMin", ZOOM_TURN_MIN)
+            ?: app.vela.ui.AppTune.value("turnZoomMin", ZOOM_TURN_MIN).coerceIn(8.0, ZOOM_FLOOR)
 
     /** The camera turns toward the maneuver it frames by at most this, off the heading (#781): a
      *  turn anywhere ahead of the car can be brought to the top of the frame. A cap of 45 left a
@@ -293,7 +350,8 @@ internal object NavTurnTarget {
         r.maneuvers.getOrNull(i)?.location
     }
 
-    /** A continue or straight step the voice says nothing for: the same test as NavEngine's. */
+    /** A continue or straight step the voice says nothing for: NavEngine's test without its
+     *  roundabout part. A roundabout's exit stays a target, so the camera frames where the ring is left. */
     private fun quiet(m: app.vela.core.model.Maneuver): Boolean =
         (m.type == app.vela.core.model.ManeuverType.CONTINUE || m.type == app.vela.core.model.ManeuverType.STRAIGHT) &&
             !app.vela.core.model.continueHasGenuineFork(m.lanes)
@@ -391,18 +449,24 @@ internal class NavFramer {
     /**
      * The zoom that puts the next maneuver ([NavTurnTarget]) [NavFraming.TURN_MARGIN_DP] under the
      * top chrome this frame was taken with (the top of the map when nothing is there), seen from
-     * the arrow at [from] with the camera wanting [tiltDeg]. NaN with no maneuver ahead or no
-     * room. Per frame, no allocation; the floor and the speed zoom are applied by
+     * the arrow at [from] with the camera wanting [tiltDeg]. With [headingDeg] (the camera is not
+     * turned toward the turn) it also stays [NavFraming.TURN_SIDE_MARGIN_DP] in from the side of a
+     * map [mapWidthPx] wide ([NavFraming.sideZoom]); NaN leaves that out. NaN with no maneuver
+     * ahead or no room. Per frame, no allocation; the floor and the speed zoom are applied by
      * [NavFraming.withTurn].
      */
-    fun turnZoom(context: android.content.Context, mapHeightPx: Int, from: app.vela.core.model.LatLng, tiltDeg: Double): Double {
+    fun turnZoom(context: android.content.Context, mapWidthPx: Int, mapHeightPx: Int, from: app.vela.core.model.LatLng, tiltDeg: Double, headingDeg: Double): Double {
         val target = NavTurnTarget.point ?: return Double.NaN
         val d = context.resources.displayMetrics.density
         if (d <= 0f || mapHeightPx <= 0) return Double.NaN
         val groundM = from.distanceTo(target)
         val arrowY = mapHeightPx * (1 + pad) / 2
         val upDp = (arrowY - chromeTopPx) / d - NavFraming.TURN_MARGIN_DP
-        return NavFraming.turnZoomFlattening(groundM, upDp, mapHeightPx / d.toDouble(), tiltDeg, from.lat)
+        val heightDp = mapHeightPx / d.toDouble()
+        val ahead = NavFraming.turnZoomFlattening(groundM, upDp, heightDp, tiltDeg, from.lat)
+        if (headingDeg.isNaN()) return ahead
+        val halfDp = mapWidthPx / 2.0 / d - NavFraming.TURN_SIDE_MARGIN_DP
+        return NavFraming.withSide(ahead, groundM, from.bearingTo(target) - headingDeg, halfDp, tiltDeg, heightDp, from.lat)
     }
 
     /** Reads the measured chrome and calls [update]. In landscape (the chrome is a left column) and
@@ -420,7 +484,7 @@ internal class NavFramer {
             pillHeightPx = pillH,
             speedTopPx = if (app.vela.ui.SpeedDisplay.on.value) NavChromeEdges.speedTopPx.toDouble() else 0.0,
             speedRightPx = NavChromeEdges.speedRightPx.toDouble(),
-            arrowHalfPx = (NavFraming.ARROW_HALF_PX * app.vela.ui.PuckStyle.scale()).toDouble(),
+            arrowHalfPx = (NavFraming.ARROW_HALF_PX * app.vela.ui.PuckStyle.phoneScale()).toDouble(),
         )
         val below = NavFraming.belowPuck(mode == app.vela.ui.RoadLabel.PUCK, pillH)
         val top = if (clear) 0 else NavChromeEdges.bannerBottomPx

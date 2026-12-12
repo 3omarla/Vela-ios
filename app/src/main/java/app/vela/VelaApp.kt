@@ -63,10 +63,17 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
     }
 
     override fun attachBaseContext(base: Context) {
-        super.attachBaseContext(AppLocale.wrap(app.vela.ui.AdaptiveDensity.wrap(base)))
+        super.attachBaseContext(AppLocale.attachApp(base))
     }
 
+    /** In the app language as it is now, not as it was at launch: a language change replaces
+     *  [AppLocale.appResources] (SPEC 9.4). */
+    override fun getResources(): android.content.res.Resources = AppLocale.appResources ?: super.getResources()
+
     override fun onCreate() {
+        // Before super.onCreate injects anything: a dial read while the graph is built (the
+        // fan-out's ambientFanoutPermits) takes the adb override too.
+        app.vela.ui.AppTune.install()
         super.onCreate()
         // A build's own data links (a local test server, -PobfManifestUrl= and the like), before
         // anything fetches. Blank means the compiled default in VelaLinks.
@@ -108,12 +115,20 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
         if (app.vela.ui.AppTune.localOn("netLog")) android.webkit.WebView.setWebContentsDebuggingEnabled(true)
         // A test switch for the routes' fallbacks (ValhallaRouter.matchOff). adb only.
         app.vela.core.data.ValhallaRouter.matchOff = app.vela.ui.AppTune.localOn("noMatch")
+        // Google's turns kept even where both open routers find them banned (TurnBans). adb only.
+        app.vela.core.data.naming.TurnBans.off = app.vela.ui.AppTune.localOn("turnBansOff")
+        app.vela.ui.AppTune.local("turnBanSpliceMaxM")?.let { app.vela.core.data.naming.TurnBans.spliceMaxM = it }
         app.vela.web.SessionRotation.appJar = http.cookieJar as? app.vela.core.di.ResettableCookieJar
+        // A Google session answered with HTTP 400 is replaced the way the Settings button does it.
+        app.vela.core.data.google.SessionHeal.startNew = { app.vela.web.SessionRotation.startNewNow(this, byHand = false) }
         app.vela.net.CronetHolder.init(this)
-        app.vela.core.net.GoogleTransport.interceptor = app.vela.net.CronetTransport(http.cookieJar, app.vela.web.WebViewCookieJar())
+        app.vela.core.net.GoogleTransport.interceptor = app.vela.net.Session400Sim(
+            app.vela.net.SearchRefusalSim(app.vela.net.CronetTransport(http.cookieJar, app.vela.web.WebViewCookieJar())),
+        )
         // Push the device class down to :core, which cannot read an :app holder (same seam as
         // CategoryFilter.enabled). Gates the ambient POI fan-out in GoogleMapsDataSource.
         app.vela.core.data.LowRamMode.enabled = app.vela.ui.MemoryPressure.lowRam
+        app.vela.core.data.RouterTestHooks.openRouterDown = app.vela.ui.AppTune.localOn("openRouterDown")
         app.vela.offline.StorageLocation.init(this)
         app.vela.offline.RoadNameTileSource.install(this) // street names for LineNamer (issue #478)
         Units.init(this)
@@ -136,11 +151,17 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
         AppLocale.init(this) // resolve the app language (system default) → drives the nav-text locale
         Traffic.init(this)
         TransitLayer.init(this)
+        app.vela.ui.BikeShareLayer.init(this) // bike-share stations, off by default (SPEC 8)
+        app.vela.ui.BikeShareTrips.init(this) // bike-share trips in transit directions, off by default (SPEC 8)
         app.vela.ui.SatelliteLayer.init(this) // persisted satellite-imagery toggle
         app.vela.ui.LayersButton.init(this) // persisted show/hide of the map layers button
         app.vela.ui.MapTilt.init(this) // two-finger tilt on/off (issue #627)
+        app.vela.ui.SmoothZoom.init(this) // Settings > Map "Smooth zoom"
         app.vela.ui.NorthLock.init(this) // Settings > Map "Keep north up"
+        app.vela.ui.PopularTimesHint.init(this) // the popular-times placeholder (issue #904)
+        app.vela.ui.TurnWithTravel.init(this) // Settings > Map "Turn the map as you drive" (issue #905)
         app.vela.ui.ParkingButton.init(this) // parking button shown with no spot saved (issue #626)
+        app.vela.ui.CarPhoneMap.init(this) // Settings > Android Auto "Show the map on the phone too"
         app.vela.ui.LinkAction.init(this) // what a location link from another app does (discussion #640)
         app.vela.ui.StartView.init(this) // where the map opens, and the view picked for it
         app.vela.ui.NavEndConfirm.init(this) // ask before ending a drive, off by default (issue #624)
@@ -150,7 +171,12 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
         app.vela.ui.SpeedCams.init(this) // same init-or-it-reads-false trap as Flock
         app.vela.ui.SpeedCamWarn.init(this) // spoken camera warning (issue #229), off by default
         app.vela.ui.SpeedingAlert.init(this) // spoken over-the-limit alert (issue #404), off by default
+        app.vela.ui.LimitDropAlert.init(this) // warning before the limit ahead drops (issue #857), off by default
         app.vela.ui.BridgeAlert.init(this) // bridge openings on the route in the Netherlands, on by default
+        app.vela.ui.TollOption.init(this) // a no-toll route beside the others when the fastest may have tolls, on by default
+        app.vela.ui.TollTransponder.init(this) // a toll shown on a route leaves out the no-transponder fee, off by default
+        app.vela.ui.TollWarning.init(this) // Start asks before a drive with tolls (issue #909), off by default
+        app.vela.ui.GooglePinLookup.init(this) // a dropped pin's address from Google, on by default
         app.vela.ui.BikeSafe.init(this) // bike routes prefer lanes and quiet streets (issue #401), on by default
         // The chooser's sticky avoid toggles, for the nav session's own fetches from the first
         // drive on (a resumed drive or an Android Auto start never opens the phone's chooser).
@@ -159,6 +185,7 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
             app.vela.core.data.RoutingPrefs.avoidHighways = p.getBoolean("avoid_highways", false)
             app.vela.core.data.RoutingPrefs.avoidFerries = p.getBoolean("avoid_ferries", false)
         }
+        app.vela.ui.nav.DriveRemember.init(this) // the drive options' "Remember for next time", off by default (issue #1121)
         app.vela.ui.FlockRouteAlert.init(this) // load the persisted "warn about cameras on route" toggle
         app.vela.ui.FlockDetour.init(this) // side-street detours around cameras (issue #600), nested under it
         app.vela.ui.FlockNavAlert.init(this) // plate-camera card + spoken alert while navigating, off by default
@@ -166,11 +193,16 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
         // instantly, route counts are reliable), then refresh from the hosted manifest so the data updates
         // without an app release (weekly CI cron re-hosts a newer version; a bump swaps it in on next launch).
         CoroutineScope(Dispatchers.IO).launch {
+            // The "maps app" entry follows the launcher's name (one call, then a no-op).
+            runCatching { app.vela.ui.AppNameAlias.syncPanel(this@VelaApp) }
             // The catalog regions' real boundaries (issue #599): until this lands, region picks
             // fall back to their boxes, which is what they always were.
             app.vela.offline.RegionPolys.ensureLoaded(this@VelaApp)
             app.vela.data.FlockCameras.ensureLoaded(this@VelaApp)
             app.vela.data.FlockCameras.refresh(this@VelaApp, app.vela.core.config.VelaLinks.flockManifest())
+            // Toll prices (SPEC 7): the bundled file, then a newer one from the tolls release.
+            app.vela.data.TollFile.ensureLoaded(this@VelaApp)
+            app.vela.data.TollFile.refresh(this@VelaApp, app.vela.core.config.VelaLinks.tollsManifest())
         }
         app.vela.ui.SimLocation.onChange = {
             locationProvider.pinned = it
@@ -183,7 +215,10 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
         app.vela.ui.MapColors.init(this)
         app.vela.ui.MapButtonShape.init(this) // round or square map buttons (issue #797)
         app.vela.ui.TurnArrows.init(this) // arrows on the route at the turns ahead (issue #804)
+        app.vela.ui.RouteBarPref.init(this) // road-ahead bar on/off, phone and car each
+        app.vela.ui.TurnInstructionText.init(this)
         app.vela.ui.CarSpeed.init(this) // the car's speed badge, off by default
+        app.vela.ui.CarLanes.init(this) // lane guidance on the car's turn card, on by default (issue #866)
         app.vela.ui.LiveReviews.init(this)
         app.vela.ui.ShowReviews.init(this)
         app.vela.ui.LoadPhotos.init(this)
@@ -192,6 +227,8 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
         app.vela.ui.PhotosOnTap.init(this)
         app.vela.ui.DetailsRetry.init(this)
         app.vela.ui.OtherLocationsAuto.init(this)
+        app.vela.ui.OpenNowDefault.init(this) // kinds of places start with Open now on, off by default (issue #1027)
+        app.vela.ui.ResultTapZoom.init(this) // a tapped result pin zooms in, on by default (issue #1003)
         app.vela.ui.RouteTrafficOnTap.init(this)
         app.vela.core.data.RoutingPrefs.googleTraffic = !app.vela.ui.RouteTrafficOnTap.on.value
         app.vela.ui.HideAdult.init(this)
@@ -199,17 +236,20 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
         app.vela.ui.GoogleFree.init(this) // "Use Vela without Google": mirrors into the :core NoGoogle flag
         app.vela.ui.Buildings3d.init(this)
         app.vela.ui.RouteTrail.init(this)
+        app.vela.ui.RouteLineWidth.init(this) // route line thickness, Normal by default (issue #1125)
         app.vela.ui.TurnDeclutterPref.init(this)
         app.vela.ui.CategoryChipsPref.init(this)
         app.vela.ui.QuickChipsPref.init(this) // which quick-category chips show, and their order (issue #779)
         app.vela.ui.RoadLabel.init(this)
         app.vela.ui.NavNorthUp.init(this)
         app.vela.ui.ZoomToTurn.init(this) // zoom out to the next turn while driving, off by default (issue #781)
+        app.vela.ui.FreeFused.init(this) // guidance by FreeFused, the fused position, on by default
+        app.vela.ui.LockScreenNav.init(this) // a drive shows over the lock screen, on by default
         app.vela.ui.PuckStyle.init(this)
         app.vela.ui.HouseNumbers.init(this) // house-number zoom gate (issue #329)
         app.vela.ui.MapNames.init(this) // which name a map label shows (issue #738)
         app.vela.ui.PreferButtons.init(this)
-        app.vela.ui.ZoomKeys.init(this)
+        app.vela.ui.MapKeys.init(this)
         app.vela.ui.PipTurnCard.init(this)
         app.vela.ui.PauseInBar.init(this)
         app.vela.ui.FasterRouteAuto.init(this)
@@ -217,6 +257,7 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
         app.vela.ui.BuildingOverlay.init(this)
         app.vela.ui.BuildingDebug.init(this)
         app.vela.ui.MapPoiPrefs.init(this)
+        app.vela.offline.OfflineMaps.init(this)
         // Mirrors into the :core flag NavEngine reads (issue #596).
         app.vela.ui.SpokenRoadNames.init(this)
         app.vela.ui.RoadNumbers.init(this) // numbered roads go by their number (issue #836), off by default
@@ -225,6 +266,8 @@ class VelaApp : Application(), coil.ImageLoaderFactory {
         app.vela.ui.VoiceSearch.init(this)
         app.vela.ui.ContactsSearch.init(this) // contacts-in-search toggle (issue #243)
         app.vela.diag.NavTrace.init(this) // opt-in nav smoothness trace (issue #251)
+        app.vela.ui.GyroTurn.init(this) // the drive arrow turned by the gyroscope (Diagnostics)
+        app.vela.ui.AutoParking.init(this) // "Save where I park" (Settings > Map)
         app.vela.ui.MapLook.init(this) // which OpenFreeMap look the basemap loads (issue #750); before MapFonts
         app.vela.ui.map.MapFonts.init(this) // Roboto basemap glyphs (cached patched style + async refresh)
         Onboarding.init(this)
